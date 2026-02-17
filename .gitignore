@@ -1,0 +1,32 @@
+# Runtime artifacts and datasets
+data/
+logs/
+
+# Python cache/build
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Coverage and test outputs
+.coverage
+.coverage.*
+htmlcov/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Streamlit/local secrets
+.streamlit/secrets.toml
+
+# Editor/temp files
+*.swp
+*.tmp
+*.pid
+
+# Local screenshots/debug images
+/image.png
+/image1.png

@@ -1,0 +1,62 @@
+[
+  {
+    "case_id": "case0001",
+    "center": "ustc",
+    "class": "BHD",
+    "note": "ustc-BHD representative"
+  },
+  {
+    "case_id": "case0043",
+    "center": "ustc",
+    "class": "LAM",
+    "note": "ustc-LAM representative"
+  },
+  {
+    "case_id": "case0044",
+    "center": "ustc",
+    "class": "LIP",
+    "note": "ustc-LIP representative"
+  },
+  {
+    "case_id": "case0041",
+    "center": "ustc",
+    "class": "PLCH",
+    "note": "ustc-PLCH representative"
+  },
+  {
+    "case_id": "case0098",
+    "center": "xiangya",
+    "class": "BHD",
+    "note": "xiangya-BHD representative"
+  },
+  {
+    "case_id": "case0112",
+    "center": "xiangya",
+    "class": "LAM",
+    "note": "xiangya-LAM representative"
+  },
+  {
+    "case_id": "case0175",
+    "center": "xiangya",
+    "class": "LIP",
+    "note": "xiangya-LIP representative"
+  },
+  {
+    "case_id": "case0145",
+    "center": "xiangya",
+    "class": "PLCH",
+    "note": "xiangya-PLCH representative"
+  },
+  {
+    "case_id": "case0002",
+    "center": "ustc",
+    "class": "BHD",
+    "note": "high-frequency class stress sample"
+  },
+  {
+    "case_id": "case0045",
+    "center": "ustc",
+    "class": "LIP",
+    "note": "high-frequency class stress sample"
+  }
+]
