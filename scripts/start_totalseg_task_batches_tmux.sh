@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT="/staff/jiaqiwei/DCLD/GemmaLung"
+ROOT="${GEMMALUNG_PROJECT_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 LOG_DIR="${ROOT}/logs/task_batches"
 mkdir -p "${LOG_DIR}"
+CONDA_SH="${CONDA_SH:-$HOME/miniconda3/etc/profile.d/conda.sh}"
+CONDA_ENV="${CONDA_ENV:-dcld}"
 
 declare -a TASKS=("total" "lung_vessels" "pleural_pericard_effusion")
 declare -a GPUS_A=(0 1 2)
@@ -22,8 +24,8 @@ for i in "${!TASKS[@]}"; do
     fi
     session="ts-${task//_/-}-g${gpu}-s${shard}"
     log_file="${LOG_DIR}/${session}.log"
-    cmd="source /staff/jiaqiwei/miniconda3/etc/profile.d/conda.sh && \
-conda activate dcld && cd ${ROOT} && \
+    cmd="if [[ ! -f \"${CONDA_SH}\" ]]; then echo \"missing conda init script: ${CONDA_SH}\"; exit 1; fi && \
+source \"${CONDA_SH}\" && conda activate \"${CONDA_ENV}\" && cd \"${ROOT}\" && \
 python run_totalseg_task_batch.py --task ${task} --gpu-id ${gpu} --shard-idx ${shard} --shard-total 2 2>&1 | tee ${log_file}"
     tmux kill-session -t "${session}" 2>/dev/null || true
     tmux new-session -d -s "${session}" "bash -lc '${cmd}'"
@@ -32,7 +34,10 @@ python run_totalseg_task_batch.py --task ${task} --gpu-id ${gpu} --shard-idx ${s
 done
 
 tmux kill-session -t ts-nodule-labelmask 2>/dev/null || true
-tmux new-session -d -s ts-nodule-labelmask "bash -lc 'source /staff/jiaqiwei/miniconda3/etc/profile.d/conda.sh && conda activate dcld && cd ${ROOT} && python run_nodule_from_labelmask_batch.py --force 2>&1 | tee ${LOG_DIR}/ts-nodule-labelmask.log'"
+nodule_cmd="if [[ ! -f \"${CONDA_SH}\" ]]; then echo \"missing conda init script: ${CONDA_SH}\"; exit 1; fi && \
+source \"${CONDA_SH}\" && conda activate \"${CONDA_ENV}\" && cd \"${ROOT}\" && \
+python run_nodule_from_labelmask_batch.py --force 2>&1 | tee ${LOG_DIR}/ts-nodule-labelmask.log"
+tmux new-session -d -s ts-nodule-labelmask "bash -lc '${nodule_cmd}'"
 echo "started ts-nodule-labelmask"
 
 echo "all task-batch sessions started"

@@ -5,6 +5,9 @@ logs/
 # Python cache/build
 __pycache__/
 *.py[cod]
+*.egg-info/
+dist/
+build/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
@@ -26,7 +29,21 @@ env/
 *.swp
 *.tmp
 *.pid
+.DS_Store
+*.bak
+
+# IDE
+.vscode/
+.idea/
 
 # Local screenshots/debug images
 /image.png
 /image1.png
+
+# Windsurf
+.windsurf/
+
+# Internal dev notes (not for public repo)
+AGENTS.md
+GEMMALUNG_CORE_DEV_PLAN_LOG.md
+GEMMALUNG_SYSTEM_DESIGN.md

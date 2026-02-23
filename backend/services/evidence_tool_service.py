@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
+import mimetypes
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Tuple
@@ -18,9 +20,11 @@ from backend.services.metrics_compute import compute_metrics
 from backend.services.report_service import ReportService
 
 AXIS_MAP = {"sagittal": 0, "coronal": 1, "axial": 2}
+ASPECT_CACHE_VERSION = "aspect_v2"
 SUPPORTED_TARGETS = {"lung", "cyst", "lung_nodules", "airway", "lung_vessels", "pleural_effusion", "lung_lesions"}
 MEASURE_TARGETS = {"cyst", "lung_nodules", "pleural_effusion"}
 LEFT_RIGHT_TARGETS = {"cyst", "lung_nodules", "pleural_effusion", "lung_vessels", "lung_lesions"}
+GALLERY_TARGETS = {"cyst", "lung_nodules", "pleural_effusion"}
 COMPOSITE_TARGETS = {
     "lung_lesions": ("cyst", "lung_nodules", "pleural_effusion"),
 }
@@ -84,6 +88,31 @@ class EvidenceToolService:
             },
         )
 
+    def artifact_data_url(self, case_id: str, artifact_id: str) -> str | None:
+        token = self._sanitize_string(artifact_id)
+        if not token or token == "[redacted_path]" or token.startswith("/"):
+            return None
+
+        case_dir = self._repo.case_dir(case_id).resolve()
+        try:
+            candidate = (case_dir / token).resolve()
+        except Exception:  # noqa: BLE001
+            return None
+        if case_dir != candidate and case_dir not in candidate.parents:
+            return None
+        if not candidate.is_file():
+            return None
+
+        try:
+            blob = candidate.read_bytes()
+        except Exception:  # noqa: BLE001
+            return None
+        if not blob:
+            return None
+        mime = mimetypes.guess_type(str(candidate))[0] or "application/octet-stream"
+        payload = base64.b64encode(blob).decode("ascii")
+        return f"data:{mime};base64,{payload}"
+
     def list_available_masks(self, case_id: str) -> ToolResult:
         tool = "list_available_masks"
         case_dir = self._repo.case_dir(case_id)
@@ -107,7 +136,6 @@ class EvidenceToolService:
             masks.append(
                 {
                     "task": target,
-                    "path": str(path) if exists else None,
                     "exists": exists,
                     "voxel_count": voxel_count,
                     "quality_flags": manifest.get("quality_flags", []),
@@ -197,6 +225,340 @@ class EvidenceToolService:
             },
             artifacts=[str(metrics_path)] if metrics_path.exists() else [],
         )
+
+    def get_case_profile(self, case_id: str) -> ToolResult:
+        tool = "get_case_profile"
+        ctx = self.load_case_context(case_id=case_id, session_id=None)
+        if not ctx.success:
+            err = ctx.error
+            return self._tool_error(
+                tool=tool,
+                code=err.code if err else "tool_internal_error",
+                message=ctx.text,
+                details=err.details if err else {},
+            )
+        masks = self.list_available_masks(case_id=case_id)
+        if not masks.success:
+            err = masks.error
+            return self._tool_error(
+                tool=tool,
+                code=err.code if err else "tool_internal_error",
+                message=masks.text,
+                details=err.details if err else {},
+            )
+
+        profile = {
+            "case_id": ctx.data.get("case_id", case_id),
+            "shape": ctx.data.get("ct_shape"),
+            "spacing": ctx.data.get("spacing"),
+            "preprocess_ready": ctx.data.get("preprocess_ready", False),
+            "available_targets": [m.get("task") for m in masks.data.get("masks", []) if m.get("exists")],
+            "missing_targets": list(masks.data.get("missing_tasks", [])),
+            "clinical_info_summary": ctx.data.get("clinical_info"),
+            "available_tasks": ctx.data.get("available_tasks", []),
+        }
+        return self._tool_ok(tool=tool, text="case profile loaded", data=profile)
+
+    def get_case_overview(self, case_id: str) -> ToolResult:
+        """Combined case profile + all quantitative metrics in one call."""
+        tool = "get_case_overview"
+        profile = self.get_case_profile(case_id=case_id)
+        if not profile.success:
+            err = profile.error
+            return self._tool_error(
+                tool=tool,
+                code=err.code if err else "tool_internal_error",
+                message=profile.text,
+                details=err.details if err else {},
+            )
+        quant = self.get_quant_table(case_id=case_id, targets=None, use_cached=True, force_recompute=False)
+        quant_data: Dict[str, Any] = {}
+        if quant.success:
+            quant_data = quant.data.get("metrics_by_target", {})
+
+        overview: Dict[str, Any] = dict(profile.data)
+        overview["metrics_by_target"] = quant_data
+        return self._tool_ok(tool=tool, text="case overview loaded", data=overview)
+
+    def get_max_burden_slices(self, case_id: str, target: str, plane: str = "auto") -> ToolResult:
+        """Find max-burden slice indices for a target across planes. Returns indices only (no images)."""
+        tool = "get_max_burden_slices"
+        plane_hint = None if plane == "auto" else plane
+        result = self.find_max_burden_slice(case_id=case_id, target=target, plane=plane_hint)
+        if not result.success:
+            err = result.error
+            return self._tool_error(
+                tool=tool,
+                code=err.code if err else "tool_internal_error",
+                message=result.text,
+                details=err.details if err else {},
+            )
+        max_by_plane = result.data.get("max_slice_by_plane", {})
+        effective = result.data.get("effective_targets", [target])
+        norm_target = result.data.get("target", target)
+        # Build next-step hint so the model knows how to call get_slice
+        next_steps = []
+        for p, idx in max_by_plane.items():
+            next_steps.append(
+                f"get_slice(plane='{p}', index={idx}, view_mode='overlay', overlay_targets={effective})"
+            )
+        return self._tool_ok(
+            tool=tool,
+            text=(
+                f"Max burden slices located for {norm_target}. "
+                f"To retrieve images, call get_slice for each plane with the indices below."
+            ),
+            data={
+                "target": norm_target,
+                "effective_targets": effective,
+                "max_slice_by_plane": max_by_plane,
+                "burden_value_by_plane": result.data.get("burden_value_by_plane", {}),
+                "next_step_hint": next_steps,
+            },
+        )
+
+    def get_quant_metrics(
+        self,
+        case_id: str,
+        targets: List[str] | None = None,
+        use_cached: bool = True,
+    ) -> ToolResult:
+        tool = "get_quant_metrics"
+        quant = self.get_quant_table(
+            case_id=case_id,
+            targets=targets,
+            use_cached=use_cached,
+            force_recompute=not use_cached,
+        )
+        if not quant.success:
+            err = quant.error
+            return self._tool_error(
+                tool=tool,
+                code=err.code if err else "tool_internal_error",
+                message=quant.text,
+                details=err.details if err else {},
+            )
+        return self._tool_ok(
+            tool=tool,
+            text="quant metrics loaded",
+            data=quant.data,
+            artifacts=quant.artifacts,
+        )
+
+    def get_slice(
+        self,
+        case_id: str,
+        plane: str,
+        index: int,
+        view_mode: str = "raw",
+        overlay_targets: List[str] | None = None,
+        alpha: float = 0.4,
+        window_center: float = -600.0,
+        window_width: float = 1500.0,
+    ) -> ToolResult:
+        tool = "get_slice"
+        mode = str(view_mode or "raw").strip().lower()
+        targets = list(overlay_targets or [])
+        if mode not in {"raw", "overlay"}:
+            return self._tool_error(tool, "invalid_argument", f"unsupported view_mode: {view_mode}")
+
+        if mode == "raw":
+            raw = self.extract_slice(
+                case_id=case_id,
+                plane=plane,
+                index=index,
+                window_center=window_center,
+                window_width=window_width,
+            )
+            if not raw.success:
+                err = raw.error
+                return self._tool_error(
+                    tool=tool,
+                    code=err.code if err else "tool_internal_error",
+                    message=raw.text,
+                    details=err.details if err else {},
+                )
+            return self._tool_ok(
+                tool=tool,
+                text="slice loaded",
+                data={
+                    "plane": plane,
+                    "index": index,
+                    "view_mode": "raw",
+                    "artifact_id": raw.data.get("slice_path"),
+                    "valid_range": raw.data.get("valid_range"),
+                },
+                artifacts=raw.artifacts,
+            )
+
+        if not targets:
+            return self._tool_error(
+                tool=tool,
+                code="invalid_argument",
+                message="overlay_targets is required when view_mode=overlay",
+            )
+        overlay = self.extract_slice_overlay(
+            case_id=case_id,
+            plane=plane,
+            index=index,
+            overlay_targets=targets,
+            alpha=alpha,
+            window_center=window_center,
+            window_width=window_width,
+        )
+        if not overlay.success:
+            err = overlay.error
+            return self._tool_error(
+                tool=tool,
+                code=err.code if err else "tool_internal_error",
+                message=overlay.text,
+                details=err.details if err else {},
+            )
+        return self._tool_ok(
+            tool=tool,
+            text="slice loaded",
+            data={
+                "plane": plane,
+                "index": index,
+                "view_mode": "overlay",
+                "artifact_id": overlay.data.get("overlay_slice_path"),
+                "raw_artifact_id": overlay.data.get("raw_slice_path"),
+                "overlay_targets": targets,
+                "overlay_stats": overlay.data.get("overlay_stats", {}),
+                "combined_slice_voxels": overlay.data.get("combined_slice_voxels"),
+                "combined_slice_pixel_fraction": overlay.data.get("combined_slice_pixel_fraction"),
+                "valid_range": overlay.data.get("valid_range"),
+            },
+            artifacts=overlay.artifacts,
+        )
+
+    def get_lesion_index(
+        self,
+        case_id: str,
+        target: str,
+        mode: str,
+        plane: str = "auto",
+        top_k: int = 3,
+    ) -> ToolResult:
+        tool = "get_lesion_index"
+        mode_norm = str(mode or "").strip().lower()
+        if plane not in {"axial", "coronal", "sagittal", "auto"}:
+            return self._tool_error(tool, "invalid_plane", f"invalid plane: {plane}")
+        plane_hint = None if plane == "auto" else plane
+        if mode_norm not in {"max_burden", "topk_lesions", "centroid"}:
+            return self._tool_error(tool, "invalid_argument", f"unsupported mode: {mode}")
+
+        if mode_norm == "max_burden":
+            result = self.find_max_burden_slice(case_id=case_id, target=target, plane=plane_hint)
+            if not result.success:
+                err = result.error
+                return self._tool_error(
+                    tool=tool,
+                    code=err.code if err else "tool_internal_error",
+                    message=result.text,
+                    details=err.details if err else {},
+                )
+            by_plane = result.data.get("max_slice_by_plane", {})
+            scores = result.data.get("burden_value_by_plane", {})
+            if plane_hint is not None and plane_hint in by_plane:
+                selected = [
+                    {
+                        "plane": plane_hint,
+                        "index": int(by_plane[plane_hint]),
+                        "score": float(scores.get(plane_hint, 0.0)),
+                    }
+                ]
+            else:
+                picked_plane = max(by_plane.keys(), key=lambda p: float(scores.get(p, 0.0)))
+                selected = [
+                    {
+                        "plane": picked_plane,
+                        "index": int(by_plane[picked_plane]),
+                        "score": float(scores.get(picked_plane, 0.0)),
+                    }
+                ]
+            return self._tool_ok(
+                tool=tool,
+                text="lesion index computed",
+                data={
+                    "target": result.data.get("target", target),
+                    "effective_targets": result.data.get("effective_targets", [target]),
+                    "mode": mode_norm,
+                    "selected_slices": selected,
+                    "burden_value_definition": result.data.get("burden_value_definition"),
+                },
+            )
+
+        measure = self.measure_lesion(case_id=case_id, target=target, top_k=max(1, int(top_k)), sort_by="volume_mm3")
+        if not measure.success:
+            err = measure.error
+            return self._tool_error(
+                tool=tool,
+                code=err.code if err else "tool_internal_error",
+                message=measure.text,
+                details=err.details if err else {},
+            )
+        lesions = list(measure.data.get("lesions", []))
+        selected: List[Dict[str, Any]] = []
+        if mode_norm == "centroid":
+            lesions = lesions[:1]
+        for lesion in lesions:
+            centroid = lesion.get("centroid_xyz", [])
+            if not isinstance(centroid, list) or len(centroid) < 3:
+                continue
+            i = int(round(float(centroid[0])))
+            j = int(round(float(centroid[1])))
+            k = int(round(float(centroid[2])))
+            if plane_hint == "sagittal":
+                selected.append({"plane": "sagittal", "index": i, "score": float(lesion.get("volume_mm3", 0.0)), "lesion_id": lesion.get("lesion_id")})
+            elif plane_hint == "coronal":
+                selected.append({"plane": "coronal", "index": j, "score": float(lesion.get("volume_mm3", 0.0)), "lesion_id": lesion.get("lesion_id")})
+            else:
+                selected.append({"plane": "axial", "index": k, "score": float(lesion.get("volume_mm3", 0.0)), "lesion_id": lesion.get("lesion_id")})
+
+        return self._tool_ok(
+            tool=tool,
+            text="lesion index computed",
+            data={
+                "target": measure.data.get("target", target),
+                "mode": mode_norm,
+                "selected_slices": selected,
+                "lesions": lesions,
+                "total_lesion_count": measure.data.get("total_lesion_count"),
+            },
+        )
+
+    def get_laterality(self, case_id: str, target: str, metric: str = "burden") -> ToolResult:
+        tool = "get_laterality"
+        laterality = self.compare_left_right(case_id=case_id, target=target, metric=metric)
+        if not laterality.success:
+            err = laterality.error
+            return self._tool_error(
+                tool=tool,
+                code=err.code if err else "tool_internal_error",
+                message=laterality.text,
+                details=err.details if err else {},
+            )
+        return self._tool_ok(tool=tool, text="laterality computed", data=laterality.data)
+
+    def get_lesion_instances(
+        self,
+        case_id: str,
+        target: str,
+        sort_by: str = "volume_mm3",
+        top_k: int = 10,
+    ) -> ToolResult:
+        tool = "get_lesion_instances"
+        lesions = self.measure_lesion(case_id=case_id, target=target, top_k=max(1, int(top_k)), sort_by=sort_by)
+        if not lesions.success:
+            err = lesions.error
+            return self._tool_error(
+                tool=tool,
+                code=err.code if err else "tool_internal_error",
+                message=lesions.text,
+                details=err.details if err else {},
+            )
+        return self._tool_ok(tool=tool, text="lesion instances loaded", data=lesions.data)
 
     def render_3d_combo(
         self,
@@ -332,6 +694,7 @@ class EvidenceToolService:
 
         ct_img = nib.load(str(ct_path))
         ct_arr = ct_img.get_fdata()
+        spacing_xyz = self._spacing_xyz(ct_img)
         axis = AXIS_MAP[plane]
         valid_range = [0, int(ct_arr.shape[axis] - 1)]
         if index < valid_range[0] or index > valid_range[1]:
@@ -345,15 +708,39 @@ class EvidenceToolService:
         cache_dir = self._repo.case_dir(case_id) / "slices" / "cache"
         cache_dir.mkdir(parents=True, exist_ok=True)
         cache_key = self._cache_key(
-            [tool, plane, str(index), f"{window_center:.3f}", f"{window_width:.3f}"]
+            [
+                tool,
+                ASPECT_CACHE_VERSION,
+                plane,
+                str(index),
+                f"{window_center:.3f}",
+                f"{window_width:.3f}",
+                f"{spacing_xyz[0]:.6f}",
+                f"{spacing_xyz[1]:.6f}",
+                f"{spacing_xyz[2]:.6f}",
+            ]
         )
         slice_path = cache_dir / f"raw_{cache_key}.png"
         from_cache = slice_path.exists()
+        aspect_applied = False
+        display_scale = 1.0
         if not from_cache:
             raw2d = self._extract_plane(ct_arr, axis, index)
             gray = self._window_to_uint8(raw2d, window_center, window_width)
             display = self._to_display(gray)
+            new_h, display_scale, aspect_applied = self._target_display_height(
+                height=display.shape[0],
+                plane=plane,
+                spacing_xyz=spacing_xyz,
+            )
+            display = self._resize_height(display, new_height=new_h, resample=Image.BILINEAR)
             Image.fromarray(display, mode="L").save(slice_path)
+        else:
+            _, display_scale, aspect_applied = self._target_display_height(
+                height=1,
+                plane=plane,
+                spacing_xyz=spacing_xyz,
+            )
 
         return self._tool_ok(
             tool=tool,
@@ -364,6 +751,8 @@ class EvidenceToolService:
                 "slice_path": str(slice_path),
                 "valid_range": valid_range,
                 "from_cache": from_cache,
+                "physical_aspect_applied": aspect_applied,
+                "display_height_scale": display_scale,
             },
             artifacts=[str(slice_path)],
         )
@@ -402,6 +791,7 @@ class EvidenceToolService:
 
         ct_img = nib.load(str(ct_path))
         ct_arr = ct_img.get_fdata()
+        spacing_xyz = self._spacing_xyz(ct_img)
         axis = AXIS_MAP[plane]
         valid_range = [0, int(ct_arr.shape[axis] - 1)]
         if index < valid_range[0] or index > valid_range[1]:
@@ -414,29 +804,98 @@ class EvidenceToolService:
 
         cache_dir = self._repo.case_dir(case_id) / "slices" / "cache"
         cache_dir.mkdir(parents=True, exist_ok=True)
-        key_fields = [tool, plane, str(index), ",".join(sorted(overlay_targets)), f"{alpha:.3f}"]
+        key_fields = [
+            tool,
+            ASPECT_CACHE_VERSION,
+            plane,
+            str(index),
+            ",".join(sorted(overlay_targets)),
+            f"{alpha:.3f}",
+            f"{spacing_xyz[0]:.6f}",
+            f"{spacing_xyz[1]:.6f}",
+            f"{spacing_xyz[2]:.6f}",
+        ]
         key_fields.extend([f"{window_center:.3f}", f"{window_width:.3f}"])
         cache_key = self._cache_key(key_fields)
         raw_path = cache_dir / f"overlay_raw_{cache_key}.png"
         overlay_path = cache_dir / f"overlay_{cache_key}.png"
         from_cache = raw_path.exists() and overlay_path.exists()
+        _, display_scale, aspect_applied = self._target_display_height(
+            height=1,
+            plane=plane,
+            spacing_xyz=spacing_xyz,
+        )
 
         if not from_cache:
             raw2d = self._extract_plane(ct_arr, axis, index)
             gray = self._window_to_uint8(raw2d, window_center, window_width)
             display_gray = self._to_display(gray)
-            Image.fromarray(display_gray, mode="L").save(raw_path)
+            new_h, display_scale, aspect_applied = self._target_display_height(
+                height=display_gray.shape[0],
+                plane=plane,
+                spacing_xyz=spacing_xyz,
+            )
+            display_gray_out = self._resize_height(display_gray, new_height=new_h, resample=Image.BILINEAR)
+            Image.fromarray(display_gray_out, mode="L").save(raw_path)
 
             rgb = np.repeat(display_gray[:, :, None], 3, axis=2).astype(np.float32)
+            overlay_stats: Dict[str, Dict[str, float | int]] = {}
+            union_mask = np.zeros(display_gray.shape, dtype=bool)
+            total_pixels = int(display_gray.size)
             for target in overlay_targets:
                 mask_arr = nib.load(str(target_paths[target])).get_fdata() > 0
                 m2d = self._extract_plane(mask_arr, axis, index).astype(bool)
                 mdisp = self._to_display(m2d.astype(np.uint8)) > 0
                 color = np.asarray(self._hex_to_rgb(self._config.target_colors.get(target, "#FF0000")), dtype=np.float32)
                 rgb[mdisp] = (1.0 - alpha) * rgb[mdisp] + alpha * color
-            Image.fromarray(np.clip(rgb, 0, 255).astype(np.uint8), mode="RGB").save(overlay_path)
+                union_mask |= mdisp
+
+                slice_voxels = int(mdisp.sum())
+                total_voxels = int(mask_arr.sum())
+                overlay_stats[target] = {
+                    "slice_voxels": slice_voxels,
+                    "slice_pixel_fraction": float(slice_voxels / max(total_pixels, 1)),
+                    "target_total_voxels": total_voxels,
+                    "slice_share_of_target": float(slice_voxels / max(total_voxels, 1)),
+                }
+            rgb_out = self._resize_height(
+                np.clip(rgb, 0, 255).astype(np.uint8),
+                new_height=new_h,
+                resample=Image.BILINEAR,
+            )
+            Image.fromarray(rgb_out, mode="RGB").save(overlay_path)
+        else:
+            overlay_stats = {}
+            union_mask = None
+            total_pixels = 0
 
         legend = {target: self._config.target_colors.get(target, "#FF0000") for target in overlay_targets}
+        if from_cache:
+            # Lightweight stats reconstruction on cache hit.
+            overlay_stats = {}
+            total_pixels = 0
+            union_mask_cache: np.ndarray | None = None
+            for target in overlay_targets:
+                mask_arr = nib.load(str(target_paths[target])).get_fdata() > 0
+                m2d = self._extract_plane(mask_arr, axis, index).astype(bool)
+                mdisp = self._to_display(m2d.astype(np.uint8)) > 0
+                if total_pixels == 0:
+                    total_pixels = int(mdisp.size)
+                    union_mask_cache = np.zeros(mdisp.shape, dtype=bool)
+                slice_voxels = int(mdisp.sum())
+                total_voxels = int(mask_arr.sum())
+                if union_mask_cache is not None:
+                    union_mask_cache |= mdisp
+                overlay_stats[target] = {
+                    "slice_voxels": slice_voxels,
+                    "slice_pixel_fraction": float(slice_voxels / max(total_pixels, 1)),
+                    "target_total_voxels": total_voxels,
+                    "slice_share_of_target": float(slice_voxels / max(total_voxels, 1)),
+                }
+            union_count = int(union_mask_cache.sum()) if union_mask_cache is not None else 0
+        else:
+            union_count = int(union_mask.sum()) if union_mask is not None else 0
+
         return self._tool_ok(
             tool=tool,
             text="slice overlay extracted",
@@ -446,7 +905,12 @@ class EvidenceToolService:
                 "raw_slice_path": str(raw_path),
                 "overlay_slice_path": str(overlay_path),
                 "legend": legend,
+                "overlay_stats": overlay_stats,
+                "combined_slice_voxels": union_count,
+                "combined_slice_pixel_fraction": float(union_count / max(total_pixels, 1)),
                 "from_cache": from_cache,
+                "physical_aspect_applied": aspect_applied,
+                "display_height_scale": display_scale,
             },
             artifacts=[str(raw_path), str(overlay_path)],
         )
@@ -756,6 +1220,530 @@ class EvidenceToolService:
             artifacts=artifacts,
         )
 
+    def get_max_burden_slice_bundle(
+        self,
+        case_id: str,
+        target: str,
+        plane: str = "auto",
+        include_raw: bool = True,
+        include_overlay: bool = True,
+        alpha: float = 0.4,
+        window_center: float = -600.0,
+        window_width: float = 1500.0,
+    ) -> ToolResult:
+        tool = "get_max_burden_slice_bundle"
+        target_norm = self._normalize_target(target)
+        if target_norm not in SUPPORTED_TARGETS:
+            return self._tool_error(
+                tool,
+                "target_not_supported",
+                f"unsupported target: {target}",
+                {"normalized_target": target_norm, "allowed_targets": sorted(SUPPORTED_TARGETS)},
+            )
+        if not include_raw and not include_overlay:
+            return self._tool_error(tool, "invalid_request", "at least one of include_raw/include_overlay must be true")
+        if alpha < 0.0 or alpha > 1.0:
+            return self._tool_error(tool, "invalid_alpha", "alpha must be in [0, 1]")
+        if plane != "auto" and plane not in AXIS_MAP:
+            return self._tool_error(tool, "invalid_plane", f"invalid plane: {plane}")
+
+        plane_hint = None if plane == "auto" else plane
+        burden_result = self.find_max_burden_slice(case_id=case_id, target=target_norm, plane=plane_hint)
+        if not burden_result.success:
+            return burden_result
+
+        max_slice_by_plane = burden_result.data.get("max_slice_by_plane", {})
+        burden_value_by_plane = burden_result.data.get("burden_value_by_plane", {})
+        effective_targets = burden_result.data.get("effective_targets", [target_norm])
+        if not isinstance(max_slice_by_plane, dict) or not max_slice_by_plane:
+            return self._tool_error(tool, "invalid_state", "max_slice_by_plane is unavailable")
+        if not isinstance(effective_targets, list) or not effective_targets:
+            effective_targets = [target_norm]
+
+        if plane_hint is not None:
+            selected_plane = plane_hint
+        else:
+            selected_plane = max(
+                max_slice_by_plane.keys(),
+                key=lambda p: float(burden_value_by_plane.get(p, 0.0)),
+            )
+        selected_index = int(max_slice_by_plane[selected_plane])
+        selected_burden = float(burden_value_by_plane.get(selected_plane, 0.0))
+
+        images: Dict[str, str] = {}
+        artifacts: List[str] = []
+        overlay_stats: Dict[str, Any] = {}
+
+        if include_raw:
+            raw_result = self.extract_slice(
+                case_id=case_id,
+                plane=selected_plane,
+                index=selected_index,
+                window_center=window_center,
+                window_width=window_width,
+            )
+            if raw_result.success:
+                raw_id = raw_result.data.get("slice_path")
+                if isinstance(raw_id, str) and raw_id:
+                    images["raw_artifact_id"] = raw_id
+                artifacts.extend(raw_result.artifacts)
+
+        if include_overlay:
+            overlay_result = self.extract_slice_overlay(
+                case_id=case_id,
+                plane=selected_plane,
+                index=selected_index,
+                overlay_targets=effective_targets,
+                alpha=alpha,
+                window_center=window_center,
+                window_width=window_width,
+            )
+            if overlay_result.success:
+                overlay_id = overlay_result.data.get("overlay_slice_path")
+                if isinstance(overlay_id, str) and overlay_id:
+                    images["overlay_artifact_id"] = overlay_id
+                artifacts.extend(overlay_result.artifacts)
+                raw_id = overlay_result.data.get("raw_slice_path")
+                if include_raw and "raw_artifact_id" not in images and isinstance(raw_id, str) and raw_id:
+                    images["raw_artifact_id"] = raw_id
+                stats = overlay_result.data.get("overlay_stats")
+                if isinstance(stats, dict):
+                    overlay_stats = stats
+
+        if not images:
+            return self._tool_error(tool, "bundle_build_failed", "failed to build max burden slice bundle")
+
+        return self._tool_ok(
+            tool=tool,
+            text="max burden slice bundle prepared",
+            data={
+                "target": target_norm,
+                "effective_targets": effective_targets,
+                "selected_plane": selected_plane,
+                "selected_index": selected_index,
+                "burden_value": selected_burden,
+                "burden_value_definition": burden_result.data.get(
+                    "burden_value_definition",
+                    "number of positive voxels on the selected slice",
+                ),
+                "images": images,
+                "overlay_stats": overlay_stats,
+                "text_summary": f"Selected {selected_plane} slice {selected_index} as max-burden slice for {target_norm}.",
+            },
+            artifacts=artifacts,
+        )
+
+    def get_target_overview_bundle(
+        self,
+        case_id: str,
+        target: str,
+        top_k: int = 3,
+        include_raw: bool = True,
+        include_overlay: bool = True,
+        alpha: float = 0.4,
+        window_center: float = -600.0,
+        window_width: float = 1500.0,
+    ) -> ToolResult:
+        tool = "get_target_overview_bundle"
+        target_norm = self._normalize_target(target)
+        if target_norm not in SUPPORTED_TARGETS:
+            return self._tool_error(
+                tool,
+                "target_not_supported",
+                f"unsupported target: {target}",
+                {"normalized_target": target_norm, "allowed_targets": sorted(SUPPORTED_TARGETS)},
+            )
+        if not include_raw and not include_overlay:
+            return self._tool_error(tool, "invalid_request", "at least one of include_raw/include_overlay must be true")
+        if alpha < 0.0 or alpha > 1.0:
+            return self._tool_error(tool, "invalid_alpha", "alpha must be in [0, 1]")
+
+        k = int(top_k) if int(top_k) > 0 else 3
+        k = min(k, 10)
+
+        triplet_result = self.get_target_burden_triplet(
+            case_id=case_id,
+            target=target_norm,
+            include_raw=include_raw,
+            include_overlay=include_overlay,
+            alpha=alpha,
+            window_center=window_center,
+            window_width=window_width,
+        )
+        if not triplet_result.success:
+            return triplet_result
+
+        triplet = triplet_result.data.get("triplet", [])
+        effective_targets = triplet_result.data.get("effective_targets", [target_norm])
+        if not isinstance(triplet, list) or not triplet:
+            return self._tool_error(tool, "bundle_build_failed", "representative triplet is unavailable")
+        if not isinstance(effective_targets, list) or not effective_targets:
+            effective_targets = [target_norm]
+
+        top_lesions: List[Dict[str, Any]] = []
+        lesion_measure_status = "not_supported_for_target"
+        if target_norm in MEASURE_TARGETS:
+            lesion_result = self.measure_lesion(case_id=case_id, target=target_norm, top_k=k, sort_by="volume_mm3")
+            if lesion_result.success:
+                lesions = lesion_result.data.get("lesions")
+                if isinstance(lesions, list):
+                    top_lesions = lesions
+                lesion_measure_status = "ok"
+            else:
+                lesion_measure_status = lesion_result.error.code if lesion_result.error else "measure_failed"
+
+        quant_result = self.get_quant_table(
+            case_id=case_id,
+            targets=None,
+            use_cached=True,
+            force_recompute=False,
+        )
+        quant_summary: Dict[str, Any] = {"target": target_norm}
+        if quant_result.success:
+            metrics_by_target = quant_result.data.get("metrics_by_target", {})
+            if isinstance(metrics_by_target, dict):
+                target_metric = metrics_by_target.get(target_norm)
+                if target_metric is None and target_norm in COMPOSITE_TARGETS:
+                    components = [metrics_by_target.get(name) for name in effective_targets if name in metrics_by_target]
+                    volume_mm3 = float(
+                        sum(float(item.get("volume_mm3", 0.0)) for item in components if isinstance(item, dict))
+                    )
+                    voxels = int(sum(int(item.get("voxels", 0)) for item in components if isinstance(item, dict)))
+                    target_metric = {
+                        "volume_mm3": volume_mm3,
+                        "voxels": voxels,
+                        "components": [name for name in effective_targets if name in metrics_by_target],
+                    }
+                quant_summary["target_metrics"] = target_metric
+            quant_summary["global_summary"] = quant_result.data.get("global_summary", {})
+
+        return self._tool_ok(
+            tool=tool,
+            text="target overview bundle prepared",
+            data={
+                "target": target_norm,
+                "effective_targets": effective_targets,
+                "triplet": triplet,
+                "top_lesions": top_lesions,
+                "lesion_measure_status": lesion_measure_status,
+                "global_quant_summary": quant_summary,
+                "text_summary": f"Prepared representative slices and top-{k} lesion summary for {target_norm}.",
+            },
+            artifacts=triplet_result.artifacts,
+        )
+
+    def get_laterality_evidence_bundle(
+        self,
+        case_id: str,
+        target: str,
+        metric: str = "burden",
+        plane: str = "auto",
+        include_raw: bool = True,
+        include_overlay: bool = True,
+        alpha: float = 0.4,
+        window_center: float = -600.0,
+        window_width: float = 1500.0,
+    ) -> ToolResult:
+        tool = "get_laterality_evidence_bundle"
+        target_norm = self._normalize_target(target)
+        if target_norm not in LEFT_RIGHT_TARGETS:
+            return self._tool_error(
+                tool,
+                "target_not_supported",
+                f"unsupported target: {target}",
+                {"normalized_target": target_norm, "allowed_targets": sorted(LEFT_RIGHT_TARGETS)},
+            )
+        if plane != "auto" and plane not in AXIS_MAP:
+            return self._tool_error(tool, "invalid_plane", f"invalid plane: {plane}")
+        if metric not in {"burden", "volume", "count"}:
+            return self._tool_error(tool, "invalid_metric", f"unsupported metric: {metric}")
+        if not include_raw and not include_overlay:
+            return self._tool_error(tool, "invalid_request", "at least one of include_raw/include_overlay must be true")
+        if alpha < 0.0 or alpha > 1.0:
+            return self._tool_error(tool, "invalid_alpha", "alpha must be in [0, 1]")
+
+        compare_result = self.compare_left_right(case_id=case_id, target=target_norm, metric=metric)
+        if not compare_result.success:
+            if compare_result.error is not None:
+                return self._tool_error(
+                    tool,
+                    compare_result.error.code,
+                    compare_result.error.message,
+                    compare_result.error.details,
+                )
+            return self._tool_error(tool, "laterality_failed", compare_result.text)
+
+        target_arr, effective_targets, left_mask, right_mask, midline, context_error = self._laterality_context(
+            case_id=case_id,
+            target=target_norm,
+        )
+        if context_error is not None:
+            return self._tool_error(tool, context_error[0], context_error[1], context_error[2])
+        if target_arr is None or left_mask is None or right_mask is None:
+            return self._tool_error(tool, "laterality_failed", "failed to build laterality context")
+
+        evidence_slices: List[Dict[str, Any]] = []
+        artifacts: List[str] = []
+        plane_hint = None if plane == "auto" else plane
+
+        for side, side_mask in (("left", left_mask), ("right", right_mask)):
+            side_pick = self._find_max_slice_for_mask(mask=side_mask, plane_hint=plane_hint)
+            if side_pick is None:
+                continue
+            side_plane, side_index, side_burden = side_pick
+            evidence_item: Dict[str, Any] = {
+                "side": side,
+                "plane": side_plane,
+                "index": side_index,
+                "burden_value": side_burden,
+            }
+            if include_raw:
+                raw_result = self.extract_slice(
+                    case_id=case_id,
+                    plane=side_plane,
+                    index=side_index,
+                    window_center=window_center,
+                    window_width=window_width,
+                )
+                if raw_result.success:
+                    raw_path = raw_result.data.get("slice_path")
+                    if isinstance(raw_path, str) and raw_path:
+                        evidence_item["raw_artifact_id"] = raw_path
+                    artifacts.extend(raw_result.artifacts)
+            if include_overlay:
+                overlay_result = self.extract_slice_overlay(
+                    case_id=case_id,
+                    plane=side_plane,
+                    index=side_index,
+                    overlay_targets=effective_targets,
+                    alpha=alpha,
+                    window_center=window_center,
+                    window_width=window_width,
+                )
+                if overlay_result.success:
+                    overlay_path = overlay_result.data.get("overlay_slice_path")
+                    if isinstance(overlay_path, str) and overlay_path:
+                        evidence_item["overlay_artifact_id"] = overlay_path
+                    artifacts.extend(overlay_result.artifacts)
+                    if include_raw and "raw_artifact_id" not in evidence_item:
+                        raw_path = overlay_result.data.get("raw_slice_path")
+                        if isinstance(raw_path, str) and raw_path:
+                            evidence_item["raw_artifact_id"] = raw_path
+            if "raw_artifact_id" in evidence_item or "overlay_artifact_id" in evidence_item:
+                evidence_slices.append(evidence_item)
+
+        return self._tool_ok(
+            tool=tool,
+            text="laterality evidence bundle prepared",
+            data={
+                "target": target_norm,
+                "effective_targets": effective_targets,
+                "metric": metric,
+                "left_value": compare_result.data.get("left_value"),
+                "right_value": compare_result.data.get("right_value"),
+                "left_right_ratio": compare_result.data.get("left_right_ratio"),
+                "dominant_side": compare_result.data.get("dominant_side"),
+                "midline_x": midline,
+                "evidence_slices": evidence_slices,
+                "text_summary": f"Laterality computed for {target_norm} using metric={metric}.",
+            },
+            artifacts=artifacts,
+        )
+
+    def get_top_lesion_gallery_bundle(
+        self,
+        case_id: str,
+        target: str,
+        top_k: int = 3,
+        views_per_lesion: str = "axial_only",
+        include_raw: bool = True,
+        include_overlay: bool = True,
+        alpha: float = 0.4,
+        window_center: float = -600.0,
+        window_width: float = 1500.0,
+    ) -> ToolResult:
+        tool = "get_top_lesion_gallery_bundle"
+        target_norm = self._normalize_target(target)
+        if target_norm not in GALLERY_TARGETS:
+            return self._tool_error(
+                tool,
+                "target_not_supported",
+                f"unsupported target: {target}",
+                {"normalized_target": target_norm, "allowed_targets": sorted(GALLERY_TARGETS)},
+            )
+        if views_per_lesion not in {"axial_only", "tri_planar"}:
+            return self._tool_error(tool, "invalid_views_per_lesion", f"unsupported views_per_lesion: {views_per_lesion}")
+        if not include_raw and not include_overlay:
+            return self._tool_error(tool, "invalid_request", "at least one of include_raw/include_overlay must be true")
+        if alpha < 0.0 or alpha > 1.0:
+            return self._tool_error(tool, "invalid_alpha", "alpha must be in [0, 1]")
+
+        k = min(max(int(top_k), 1), 10)
+        measure_result = self.measure_lesion(case_id=case_id, target=target_norm, top_k=k, sort_by="volume_mm3")
+        if not measure_result.success:
+            if measure_result.error is not None:
+                return self._tool_error(
+                    tool,
+                    measure_result.error.code,
+                    measure_result.error.message,
+                    measure_result.error.details,
+                )
+            return self._tool_error(tool, "measure_failed", measure_result.text)
+
+        lesions_raw = measure_result.data.get("lesions", [])
+        if not isinstance(lesions_raw, list) or not lesions_raw:
+            return self._tool_error(tool, "no_lesion_found", "no lesion found")
+
+        target_path = self._existing_target_paths(case_id).get(target_norm)
+        if target_path is None:
+            return self._tool_error(tool, "mask_missing", "target mask is missing", {"target": target_norm})
+        target_shape = nib.load(str(target_path)).shape[:3]
+        nx, ny, nz = int(target_shape[0]), int(target_shape[1]), int(target_shape[2])
+
+        lesions_out: List[Dict[str, Any]] = []
+        artifacts: List[str] = []
+        for lesion in lesions_raw:
+            if not isinstance(lesion, dict):
+                continue
+            centroid = lesion.get("centroid_xyz", [])
+            if not isinstance(centroid, list) or len(centroid) < 3:
+                continue
+            ci = int(np.clip(int(round(float(centroid[0]))), 0, nx - 1))
+            cj = int(np.clip(int(round(float(centroid[1]))), 0, ny - 1))
+            ck = int(np.clip(int(round(float(centroid[2]))), 0, nz - 1))
+            planes = [("axial", ck)]
+            if views_per_lesion == "tri_planar":
+                planes = [("axial", ck), ("coronal", cj), ("sagittal", ci)]
+
+            rep_slices: List[Dict[str, Any]] = []
+            for plane_name, index in planes:
+                item: Dict[str, Any] = {
+                    "plane": plane_name,
+                    "index": int(index),
+                }
+                if include_raw:
+                    raw_result = self.extract_slice(
+                        case_id=case_id,
+                        plane=plane_name,
+                        index=int(index),
+                        window_center=window_center,
+                        window_width=window_width,
+                    )
+                    if raw_result.success:
+                        raw_id = raw_result.data.get("slice_path")
+                        if isinstance(raw_id, str) and raw_id:
+                            item["raw_artifact_id"] = raw_id
+                        artifacts.extend(raw_result.artifacts)
+                if include_overlay:
+                    overlay_result = self.extract_slice_overlay(
+                        case_id=case_id,
+                        plane=plane_name,
+                        index=int(index),
+                        overlay_targets=[target_norm],
+                        alpha=alpha,
+                        window_center=window_center,
+                        window_width=window_width,
+                    )
+                    if overlay_result.success:
+                        overlay_id = overlay_result.data.get("overlay_slice_path")
+                        if isinstance(overlay_id, str) and overlay_id:
+                            item["overlay_artifact_id"] = overlay_id
+                        artifacts.extend(overlay_result.artifacts)
+                        if include_raw and "raw_artifact_id" not in item:
+                            raw_id = overlay_result.data.get("raw_slice_path")
+                            if isinstance(raw_id, str) and raw_id:
+                                item["raw_artifact_id"] = raw_id
+                if "raw_artifact_id" in item or "overlay_artifact_id" in item:
+                    rep_slices.append(item)
+
+            lesion_out = {
+                "lesion_id": lesion.get("lesion_id"),
+                "volume_mm3": lesion.get("volume_mm3"),
+                "voxel_count": lesion.get("voxel_count"),
+                "centroid_xyz": lesion.get("centroid_xyz"),
+                "bbox_xyz": lesion.get("bbox_xyz"),
+                "representative_slices": rep_slices,
+            }
+            lesions_out.append(lesion_out)
+
+        return self._tool_ok(
+            tool=tool,
+            text="top lesion gallery bundle prepared",
+            data={
+                "target": target_norm,
+                "rank_rule": "volume_mm3_desc",
+                "top_k_requested": k,
+                "total_lesion_count": measure_result.data.get("total_lesion_count"),
+                "lesions": lesions_out,
+                "text_summary": f"Prepared top-{len(lesions_out)} lesion gallery for {target_norm}.",
+            },
+            artifacts=artifacts,
+        )
+
+    def _laterality_context(
+        self,
+        case_id: str,
+        target: str,
+    ) -> Tuple[
+        np.ndarray | None,
+        List[str],
+        np.ndarray | None,
+        np.ndarray | None,
+        float | None,
+        Tuple[str, str, Dict[str, Any]] | None,
+    ]:
+        target_paths = self._existing_target_paths(case_id)
+        lung_path = target_paths.get("lung")
+        if lung_path is None:
+            return None, [target], None, None, None, ("midline_estimation_failed", "lung mask is missing", {})
+
+        target_arr, effective_targets, load_error = self._load_target_mask(case_id=case_id, target=target)
+        if load_error is not None:
+            return None, effective_targets, None, None, None, load_error
+
+        lung_arr = nib.load(str(lung_path)).get_fdata() > 0
+        if not lung_arr.any():
+            return None, effective_targets, None, None, None, ("midline_estimation_failed", "lung mask is empty", {})
+
+        xs = np.where(lung_arr)[0]
+        midline = float((float(xs.min()) + float(xs.max())) / 2.0)
+        coords_x = np.indices(target_arr.shape)[0]
+        left_region = coords_x < midline
+        right_region = ~left_region
+        left_mask = target_arr & left_region
+        right_mask = target_arr & right_region
+        return target_arr, effective_targets, left_mask, right_mask, midline, None
+
+    def _find_max_slice_for_mask(
+        self,
+        mask: np.ndarray,
+        plane_hint: str | None,
+    ) -> Tuple[str, int, float] | None:
+        if not mask.any():
+            return None
+        burden_by_plane = {
+            "axial": mask.sum(axis=(0, 1)),
+            "coronal": mask.sum(axis=(0, 2)),
+            "sagittal": mask.sum(axis=(1, 2)),
+        }
+        if plane_hint is not None:
+            burden_1d = burden_by_plane[plane_hint]
+            index = int(np.argmax(burden_1d))
+            value = float(burden_1d[index])
+            return plane_hint, index, value
+
+        best_plane = "axial"
+        best_index = 0
+        best_value = -1.0
+        for plane_name, burden_1d in burden_by_plane.items():
+            idx = int(np.argmax(burden_1d))
+            val = float(burden_1d[idx])
+            if val > best_value:
+                best_plane = plane_name
+                best_index = idx
+                best_value = val
+        return best_plane, best_index, best_value
+
     def _normalize_target(self, target: str) -> str:
         key = str(target or "").strip().lower()
         if key in TARGET_ALIASES:
@@ -914,6 +1902,57 @@ class EvidenceToolService:
 
     def _to_display(self, arr2d: np.ndarray) -> np.ndarray:
         return np.flipud(arr2d.T)
+
+    def _spacing_xyz(self, nifti_img: nib.Nifti1Image) -> Tuple[float, float, float]:
+        zooms = tuple(float(v) for v in nifti_img.header.get_zooms()[:3])
+        if len(zooms) >= 3:
+            return (
+                max(zooms[0], 1e-6),
+                max(zooms[1], 1e-6),
+                max(zooms[2], 1e-6),
+            )
+        if len(zooms) == 2:
+            return (max(zooms[0], 1e-6), max(zooms[1], 1e-6), 1.0)
+        if len(zooms) == 1:
+            return (max(zooms[0], 1e-6), 1.0, 1.0)
+        return (1.0, 1.0, 1.0)
+
+    def _display_pixel_spacing(self, plane: str, spacing_xyz: Tuple[float, float, float]) -> Tuple[float, float]:
+        sx, sy, sz = spacing_xyz
+        if plane == "axial":
+            return sy, sx
+        if plane == "coronal":
+            return sz, sx
+        return sz, sy
+
+    def _target_display_height(
+        self,
+        height: int,
+        plane: str,
+        spacing_xyz: Tuple[float, float, float],
+    ) -> Tuple[int, float, bool]:
+        row_spacing, col_spacing = self._display_pixel_spacing(plane=plane, spacing_xyz=spacing_xyz)
+        scale = float(row_spacing / max(col_spacing, 1e-6))
+        if not np.isfinite(scale):
+            return max(int(height), 1), 1.0, False
+        if abs(scale - 1.0) < 0.02:
+            return max(int(height), 1), scale, False
+        base_h = max(int(height), 1)
+        new_h = max(int(round(base_h * scale)), 1)
+        return new_h, scale, new_h != base_h
+
+    def _resize_height(self, arr: np.ndarray, new_height: int, resample: int) -> np.ndarray:
+        if new_height <= 0:
+            return arr
+        if arr.ndim not in (2, 3):
+            return arr
+        h, w = arr.shape[:2]
+        if h == new_height:
+            return arr
+        mode = "L" if arr.ndim == 2 else "RGB"
+        pil = Image.fromarray(arr, mode=mode)
+        resized = pil.resize((w, int(new_height)), resample=resample)
+        return np.asarray(resized, dtype=arr.dtype)
 
     def _hex_to_rgb(self, hex_color: str) -> Tuple[int, int, int]:
         value = hex_color.strip().lstrip("#")

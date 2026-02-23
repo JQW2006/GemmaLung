@@ -43,10 +43,8 @@ class ChatTurnResponse(BaseModel):
     case_id: str
     answer: str
     images: List[ChatImage] = Field(default_factory=list)
+    response_mode: Literal["free_chat", "general"] = "free_chat"
+    grounding_status: Literal["grounded", "partial", "insufficient"] = "grounded"
+    safety_flags: List[str] = Field(default_factory=list)
     tool_traces: List[ToolTrace] = Field(default_factory=list)
     raw_model_response: Optional[str] = None
-
-
-class BuildStructuredReportRequest(BaseModel):
-    question_context: Optional[str] = None
-    include_sections: Optional[List[str]] = None

@@ -1,21 +1,27 @@
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List
 
 
+def _project_root() -> Path:
+    return Path(__file__).resolve().parents[1]
+
+
 @dataclass
 class PipelineConfig:
-    root: Path = Path("/staff/jiaqiwei/DCLD")
-    project_root: Path = Path("/staff/jiaqiwei/DCLD/GemmaLung")
-    cases_csv: Path = Path("/staff/jiaqiwei/DCLD/final_dataset/case_labels.csv")
-    ct_dir: Path = Path("/staff/jiaqiwei/DCLD/final_dataset")
-    cyst_dir: Path = Path("/staff/jiaqiwei/DCLD/final_dataset_cyst")
-    labelmask_dir: Path = Path("/staff/jiaqiwei/DCLD/final_dataset_labelmask")
-    out_cases_dir: Path = Path("/staff/jiaqiwei/DCLD/GemmaLung/data/cases")
-    tmp_dir: Path = Path("/staff/jiaqiwei/DCLD/GemmaLung/data/tmp")
-    logs_dir: Path = Path("/staff/jiaqiwei/DCLD/GemmaLung/logs")
+    # Override these via environment variables or constructor arguments
+    root: Path = field(default_factory=lambda: Path(os.environ.get("GEMMALUNG_DATA_ROOT", str(_project_root().parent))))
+    project_root: Path = field(default_factory=_project_root)
+    cases_csv: Path = field(default_factory=lambda: Path(os.environ.get("GEMMALUNG_CASES_CSV", str(_project_root().parent / "final_dataset" / "case_labels.csv"))))
+    ct_dir: Path = field(default_factory=lambda: Path(os.environ.get("GEMMALUNG_CT_DIR", str(_project_root().parent / "final_dataset"))))
+    cyst_dir: Path = field(default_factory=lambda: Path(os.environ.get("GEMMALUNG_CYST_DIR", str(_project_root().parent / "final_dataset_cyst"))))
+    labelmask_dir: Path = field(default_factory=lambda: Path(os.environ.get("GEMMALUNG_LABELMASK_DIR", str(_project_root().parent / "final_dataset_labelmask"))))
+    out_cases_dir: Path = field(default_factory=lambda: _project_root() / "data" / "cases")
+    tmp_dir: Path = field(default_factory=lambda: _project_root() / "data" / "tmp")
+    logs_dir: Path = field(default_factory=lambda: _project_root() / "logs")
     workers: int = 6
     skip_gpu_ids: List[int] = field(default_factory=lambda: [6])
     max_retries_per_task: int = 1

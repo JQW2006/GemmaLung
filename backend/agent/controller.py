@@ -1,14 +1,72 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any, Dict, List, Optional, Tuple
 
-from backend.agent.intent_router import IntentDecision, IntentRouter
 from backend.agent.llm_client import LLMClient
+from backend.agent.response_postprocessor import ResponsePostprocessor
 from backend.agent.tool_executor import ToolExecutor
 from backend.agent.tool_registry import ToolRegistry
 from backend.schemas.agent import ChatImage, ChatMessage, ChatTurnResponse, ToolTrace
 from backend.services.evidence_tool_service import EvidenceToolService
+
+SYSTEM_PROMPT = """\
+You are GemmaLung, an AI-powered lung CT analysis assistant built on Google MedGemma. \
+You help radiologists and clinicians rapidly explore, visualize, and interpret \
+pulmonary CT scans — like an intelligent, conversational ITK-SNAP.
+
+## Available Tools
+You have tools to retrieve CT data, quantitative metrics, and lesion analysis. \
+The patient's CT has pre-computed segmentation masks for these structures:
+- **lung**: overall lung parenchyma
+- **cyst**: cystic lesions
+- **lung_nodules**: solid/sub-solid pulmonary nodules
+- **airway**: tracheobronchial tree
+- **lung_vessels**: pulmonary vasculature
+- **pleural_effusion**: pleural fluid collections
+
+## Overlay Color Legend (CRITICAL — memorize this)
+In overlay images, colored regions represent segmented structures:
+- **RED** = cyst
+- **YELLOW** = lung_nodules
+- **CYAN** = airway
+- **PURPLE** = lung_vessels
+- **TEAL** = pleural_effusion
+- **GREEN** = lung
+When analyzing overlay images, ONLY describe what the colored regions show. \
+Match the color to the correct structure name above. \
+These are chest CT images — all visible structures are thoracic.
+
+## Workflow Guidelines
+1. **Specific slice + lesion analysis**: Call get_slice(view_mode='overlay', \
+overlay_targets=[target], plane=..., index=...), then describe the colored regions.
+2. **Patient overview**: Call get_case_overview(), then synthesize a clinical summary \
+with preliminary impressions and alerts based on the quantitative data.
+3. **Comprehensive lesion analysis**: Call get_max_burden_slices(target=...) to find \
+the most affected slice for each plane. The system will automatically retrieve \
+overlay images for each plane. Then analyze all views together.
+4. **Risk assessment**: Call get_case_overview() first, then optionally retrieve \
+key images for the most concerning findings, then provide recommendations.
+5. **Left-right comparison / laterality**: Call get_laterality(target=..., metric='burden') \
+to get quantitative left-right comparison.
+6. **Individual lesion characterization**: Call get_lesion_instances(target=..., top_k=N) \
+to get volume, centroid, and bounding box of the N largest lesions.
+7. **Multi-target overlay**: Call get_slice(view_mode='overlay', \
+overlay_targets=['cyst','lung_nodules','pleural_effusion'], ...) to show multiple \
+lesion types on one slice simultaneously.
+
+## Tool Call Format
+Use function-calling if available. Otherwise return JSON:
+{"tool_calls":[{"name":"tool_name","arguments":{...}}]}
+
+## Response Rules
+- Provide clinically relevant observations, not definitive diagnoses.
+- Be structured: use markdown headers (##) and bullet points.
+- If evidence is insufficient, say what is missing.
+- Match the user's language (English or Chinese).
+- Do NOT output planning steps or chain-of-thought — only the final clinical answer.
+"""
 
 
 class AgentController:
@@ -17,292 +75,393 @@ class AgentController:
         llm_client: LLMClient,
         tool_registry: ToolRegistry,
         evidence_service: EvidenceToolService,
-        default_max_steps: int = 4,  # noqa: ARG002
+        default_max_steps: int = 8,
     ) -> None:
         self._client = llm_client
         self._registry = tool_registry
         self._evidence = evidence_service
-        self._intent_router = IntentRouter()
         self._tool_executor = ToolExecutor(tool_registry=tool_registry)
+        self._postprocessor = ResponsePostprocessor()
+        self._default_max_steps = max(1, int(default_max_steps))
 
     def run_turn(
         self,
         case_id: str,
         question: str,
-        history: List[ChatMessage] | None = None,  # noqa: ARG002
-        max_steps: int | None = None,  # noqa: ARG002
+        history: List[ChatMessage] | None = None,
+        max_steps: int | None = None,
         debug: bool = False,
     ) -> ChatTurnResponse:
+        step_limit = min(max(1, int(max_steps or self._default_max_steps)), 12)
         tool_traces: List[ToolTrace] = []
+        output_images: List[ChatImage] = []
+        safety_flags: List[str] = []
         raw_model_response: Optional[str] = None
+        final_answer = ""
 
-        bootstrap_trace, _ = self._tool_executor.run_tool(
-            case_id=case_id,
-            step=0,
-            tool_name="load_case_context",
-            arguments={},
-        )
-        tool_traces.append(bootstrap_trace)
+        messages = self._build_messages(question=question, history=history or [], case_id=case_id)
+        tools = self._registry.tool_definitions()
 
-        decision = self._intent_router.route(question)
-        for step, (tool_name, arguments) in enumerate(decision.tool_calls, start=1):
-            trace, _ = self._tool_executor.run_tool(
-                case_id=case_id,
-                step=step,
-                tool_name=tool_name,
-                arguments=arguments,
+        images_ready = False
+        for step in range(1, step_limit + 1):
+            use_tools = tools if not images_ready else None
+            model_response = self._client.chat_completion_response(
+                messages=messages,
+                temperature=0.3,
+                max_tokens=1024,
+                strict_json=False,
+                tools=use_tools,
+                tool_choice="auto" if use_tools else "none",
+                allow_no_tools_retry=False,
             )
-            tool_traces.append(trace)
+            raw_model_response = json.dumps(model_response.get("raw", {}), ensure_ascii=False)
+            raw_content = str(model_response.get("content") or "")
+            tool_calls = list(model_response.get("tool_calls") or [])
+            if not tool_calls and not images_ready:
+                tool_calls = self._parse_tool_calls_from_text(raw_content)
+            assistant_text = self._clean_answer_text(raw_content)
 
-        images = self._collect_images(decision, tool_traces)
-        answer, raw_model_response = self._build_answer(
+            if tool_calls and not images_ready:
+                safety_flags.append("tool_call_used")
+                messages.append(self._assistant_tool_call_message(tool_calls=tool_calls))
+                new_images, tool_failed = self._execute_tool_calls(
+                    case_id=case_id,
+                    step=step,
+                    tool_calls=tool_calls,
+                    messages=messages,
+                    traces=tool_traces,
+                )
+                if tool_failed:
+                    safety_flags.append("tool_error_seen")
+                output_images.extend(new_images)
+
+                # Auto-chain: get_max_burden_slices → get_slice for each plane
+                chained = self._auto_chain_slice_calls(
+                    case_id=case_id, step=step, tool_calls=tool_calls,
+                    traces=tool_traces, messages=messages,
+                )
+                if chained:
+                    output_images.extend(chained)
+
+                # If we collected overlay images, mark ready so next step forces analysis
+                if output_images and any(img.variant == "overlay" for img in output_images):
+                    if not images_ready:
+                        images_ready = True
+                        self._amend_last_msg_with_analysis_request(messages)
+                continue
+
+            # If model generated text without using tools on step 1, nudge it to use tools
+            if not tool_calls and not images_ready and step == 1 and not tool_traces:
+                messages.append({"role": "assistant", "content": assistant_text or "I will gather evidence first."})
+                nudge = "You MUST use tools to gather evidence before answering. Call the appropriate tool now."
+                q_lower = question.lower()
+                if any(kw in q_lower for kw in ["comprehensive", "across all", "multi-view", "all views"]):
+                    nudge += " For comprehensive multi-view analysis, start with get_max_burden_slices."
+                messages.append({"role": "user", "content": nudge})
+                continue
+
+            if assistant_text:
+                final_answer = assistant_text
+                safety_flags.append("llm_answer_used")
+                break
+
+        if not final_answer:
+            if output_images:
+                final_answer = "Evidence images have been retrieved and are displayed above."
+            else:
+                final_answer = (
+                    "I was unable to produce a complete analysis in this turn. "
+                    "Please try a more specific question, such as specifying a lesion type, plane, and slice index."
+                )
+            safety_flags.append("fallback_answer_used")
+            if len(tool_traces) >= step_limit:
+                safety_flags.append("max_steps_reached")
+
+        final_answer = self._postprocessor.finalize(
             question=question,
-            decision=decision,
-            traces=tool_traces,
+            answer=final_answer,
+            tool_traces=tool_traces,
         )
 
         return ChatTurnResponse(
             case_id=case_id,
-            answer=answer,
-            images=images,
+            answer=final_answer,
+            images=self._dedup_images(output_images),
+            response_mode="free_chat",
+            grounding_status=self._grounding_status(tool_traces=tool_traces),
+            safety_flags=self._dedup_flags(safety_flags),
             tool_traces=tool_traces if debug else [],
             raw_model_response=raw_model_response if debug else None,
         )
 
-    def _build_answer(
-        self,
-        question: str,
-        decision: IntentDecision,
-        traces: List[ToolTrace],
-    ) -> Tuple[str, Optional[str]]:
-        evidence = self._build_evidence_summary(traces)
-        language = self._detect_language(question)
-        system_prompt = (
-            "You are GemmaLung, a clinical efficiency assistant for lung imaging. "
-            "Do not provide definitive diagnosis. "
-            "Use practical, doctor-facing wording. "
-            "Respond in English unless the user explicitly requested another language. "
-            "Write one concise paragraph only."
-        )
-        user_prompt = (
-            f"Question:\n{question}\n\n"
-            f"Intent: {decision.intent}\n"
-            f"Primary target: {decision.target}\n"
-            f"Expected language: {language}\n\n"
-            "Tool evidence JSON:\n"
-            f"{json.dumps(evidence, ensure_ascii=False)}\n\n"
-            "If the user asked for specific slice index, explicitly mention plane and index in your answer. "
-            "If evidence is limited, explicitly say so and keep the statement cautious."
-        )
-        messages = [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ]
-        try:
-            raw = self._client.chat_completion(
-                messages=messages,
-                temperature=0.1,
-                max_tokens=320,
-                strict_json=False,
-            )
-            text = self._clean_answer_text(str(raw or ""))
-            if text and not self._is_unacceptable_answer(text):
-                return text, raw
-        except Exception:  # noqa: BLE001
-            pass
-        return self._fallback_answer(decision=decision, traces=traces), None
+    # ---- Message construction ----
 
-    def _build_evidence_summary(self, traces: List[ToolTrace]) -> Dict[str, Any]:
-        tool_results: List[Dict[str, Any]] = []
-        for trace in traces:
-            tool_results.append(
+    def _build_messages(self, question: str, history: List[ChatMessage], case_id: str = "") -> List[Dict[str, Any]]:
+        system = SYSTEM_PROMPT
+        if case_id:
+            system += (
+                f"\n\n## Current Session\n"
+                f"A patient case ({case_id}) is already loaded and ready. "
+                f"You can call any tool immediately — no additional data upload is needed. "
+                f"Always use tools to gather evidence before answering."
+            )
+        messages: List[Dict[str, Any]] = [{"role": "system", "content": system}]
+        for item in history:
+            role = str(item.role)
+            content = str(item.content or "").strip()
+            if role not in {"user", "assistant"} or not content:
+                continue
+            messages.append({"role": role, "content": content})
+        messages.append({"role": "user", "content": str(question or "")})
+        return messages
+
+    def _assistant_tool_call_message(self, tool_calls: List[Dict[str, Any]]) -> Dict[str, Any]:
+        normalized_calls: List[Dict[str, Any]] = []
+        for idx, item in enumerate(tool_calls):
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or "").strip()
+            if not name:
+                continue
+            arguments = str(item.get("arguments") or "{}")
+            call_id = str(item.get("id") or f"call_{idx+1}")
+            normalized_calls.append(
                 {
-                    "tool": trace.tool_name,
-                    "success": trace.success,
-                    "text": trace.text,
-                    "arguments": trace.arguments,
-                    "data": trace.data,
+                    "id": call_id,
+                    "name": name,
+                    "arguments": self._safe_json_loads(arguments),
                 }
             )
-        return {"tool_results": tool_results}
+        return {
+            "role": "assistant",
+            "content": json.dumps({"action": "tool_calls", "tool_calls": normalized_calls}, ensure_ascii=False),
+        }
 
-    def _collect_images(self, decision: IntentDecision, traces: List[ToolTrace]) -> List[ChatImage]:
-        items: List[ChatImage] = []
-        if decision.intent not in {"slice_only", "slice_target_analysis", "target_global_analysis"}:
-            return items
+    # ---- Auto-chain helpers ----
 
-        for trace in traces:
-            if not trace.success:
+    def _auto_chain_slice_calls(
+        self,
+        case_id: str,
+        step: int,
+        tool_calls: List[Dict[str, Any]],
+        traces: List[ToolTrace],
+        messages: List[Dict[str, Any]],
+    ) -> List[ChatImage]:
+        """After get_max_burden_slices, automatically call get_slice for each plane."""
+        chained_images: List[ChatImage] = []
+        for tc in tool_calls:
+            if str(tc.get("name", "")).strip() != "get_max_burden_slices":
                 continue
-            data = trace.data or {}
-            if trace.tool_name == "extract_slice":
-                artifact_id = self._artifact_from_data(data, "slice_path")
-                if artifact_id:
-                    plane = self._to_str(data.get("plane"))
-                    index = self._to_int(data.get("index"))
-                    items.append(
-                        ChatImage(
-                            artifact_id=artifact_id,
-                            plane=plane,
-                            index=index,
-                            variant="raw",
-                            caption=self._caption(plane, index, None, "raw"),
-                        )
-                    )
-            elif trace.tool_name == "extract_slice_overlay":
-                raw_id = self._artifact_from_data(data, "raw_slice_path")
-                overlay_id = self._artifact_from_data(data, "overlay_slice_path")
-                plane = self._to_str(data.get("plane"))
-                index = self._to_int(data.get("index"))
-                target = decision.target if decision.target != "lung_lesions" else None
-                if raw_id and decision.intent != "slice_target_analysis":
-                    items.append(
-                        ChatImage(
-                            artifact_id=raw_id,
-                            plane=plane,
-                            index=index,
-                            target=target,
-                            variant="raw",
-                            caption=self._caption(plane, index, target, "raw"),
-                        )
-                    )
-                if overlay_id:
-                    items.append(
-                        ChatImage(
-                            artifact_id=overlay_id,
-                            plane=plane,
-                            index=index,
-                            target=target,
-                            variant="overlay",
-                            caption=self._caption(plane, index, target, "overlay"),
-                        )
-                    )
-            elif trace.tool_name == "get_target_burden_triplet":
-                triplet = data.get("triplet", [])
-                if not isinstance(triplet, list):
-                    continue
-                for item in triplet:
-                    if not isinstance(item, dict):
-                        continue
-                    plane = self._to_str(item.get("plane"))
-                    index = self._to_int(item.get("index"))
-                    target = self._to_str(item.get("target"))
-                    raw_id = self._to_str(item.get("raw_artifact_id"))
-                    overlay_id = self._to_str(item.get("overlay_artifact_id"))
-                    if raw_id:
-                        items.append(
-                            ChatImage(
-                                artifact_id=raw_id,
-                                plane=plane,
-                                index=index,
-                                target=target,
-                                variant="raw",
-                                caption=self._caption(plane, index, target, "raw"),
-                            )
-                        )
-                    if overlay_id:
-                        items.append(
-                            ChatImage(
-                                artifact_id=overlay_id,
-                                plane=plane,
-                                index=index,
-                                target=target,
-                                variant="overlay",
-                                caption=self._caption(plane, index, target, "overlay"),
-                            )
-                        )
-        return self._dedup_images(items)
-
-    def _fallback_answer(self, decision: IntentDecision, traces: List[ToolTrace]) -> str:
-        if decision.intent == "slice_only" and decision.plane is not None and decision.index is not None:
-            return (
-                f"I retrieved the {decision.plane} slice at index {decision.index}. "
-                "Please review the attached raw image for direct visual confirmation."
+            matching_traces = [t for t in traces if t.tool_name == "get_max_burden_slices" and t.success and t.data]
+            if not matching_traces:
+                continue
+            data = matching_traces[-1].data
+            max_by_plane = data.get("max_slice_by_plane", {})
+            effective = data.get("effective_targets", [])
+            if not max_by_plane or not effective:
+                continue
+            slice_calls = []
+            for plane, idx in max_by_plane.items():
+                slice_calls.append({
+                    "name": "get_slice",
+                    "arguments": json.dumps({
+                        "plane": plane,
+                        "index": idx,
+                        "view_mode": "overlay",
+                        "overlay_targets": effective,
+                    }),
+                })
+            if not slice_calls:
+                continue
+            messages.append(self._assistant_tool_call_message(tool_calls=slice_calls))
+            new_imgs, _ = self._execute_tool_calls(
+                case_id=case_id,
+                step=step + 100,
+                tool_calls=slice_calls,
+                messages=messages,
+                traces=traces,
             )
+            chained_images.extend(new_imgs)
+        return chained_images
 
-        if (
-            decision.intent == "slice_target_analysis"
-            and decision.plane is not None
-            and decision.index is not None
-            and decision.target != "lung_lesions"
-        ):
-            return (
-                f"I retrieved the {decision.plane} slice at index {decision.index} and generated an overlay for "
-                f"{decision.target}. Please correlate the highlighted region with the raw image and clinical context."
-            )
-
-        if decision.intent == "laterality":
-            data = self._first_success_data(traces, "compare_left_right")
-            if data:
-                left = data.get("left_value")
-                right = data.get("right_value")
-                ratio = data.get("left_right_ratio")
-                dominant = data.get("dominant_side")
-                if isinstance(left, (int, float)) and isinstance(right, (int, float)):
-                    ratio_text = f"{float(ratio):.2f}" if isinstance(ratio, (int, float)) else "N/A"
-                    return (
-                        f"Laterality comparison shows left={float(left):.3f}, right={float(right):.3f}, "
-                        f"ratio={ratio_text}, dominant side={dominant}. "
-                        "Use this as imaging support and combine with full clinical review."
-                    )
-            return "I could not produce a stable laterality estimate from current evidence."
-
-        if decision.intent == "target_global_analysis":
-            target = decision.target
-            quant = self._first_success_data(traces, "get_quant_table")
-            triplet = self._first_success_data(traces, "get_target_burden_triplet")
-            metrics = {}
-            if isinstance(quant, dict):
-                metrics = (quant.get("metrics_by_target") or {}).get(target, {})
-            volume = metrics.get("volume_mm3") if isinstance(metrics, dict) else None
-            comps = metrics.get("connected_components") if isinstance(metrics, dict) else None
-            planes = []
-            if isinstance(triplet, dict):
-                for item in triplet.get("triplet", []):
-                    if isinstance(item, dict):
-                        plane = item.get("plane")
-                        idx = item.get("index")
-                        if isinstance(plane, str) and isinstance(idx, int):
-                            planes.append(f"{plane} {idx}")
-            summary_bits = [f"{target} analysis completed"]
-            if isinstance(volume, (int, float)):
-                summary_bits.append(f"volume {float(volume):.2f} mm3")
-            if isinstance(comps, int):
-                summary_bits.append(f"components {comps}")
-            if planes:
-                summary_bits.append(f"key burden slices: {', '.join(planes)}")
-            return ". ".join(summary_bits) + ". Please review attached slices for visual confirmation."
-
-        if decision.intent == "quantification":
-            quant = self._first_success_data(traces, "get_quant_table")
-            if isinstance(quant, dict):
-                metrics = quant.get("metrics_by_target", {})
-                if isinstance(metrics, dict) and metrics:
-                    parts = []
-                    for target, stat in metrics.items():
-                        if not isinstance(stat, dict):
-                            continue
-                        volume = stat.get("volume_mm3")
-                        comp = stat.get("connected_components")
-                        if isinstance(volume, (int, float)):
-                            piece = f"{target}: volume {float(volume):.2f} mm3"
-                            if isinstance(comp, int):
-                                piece += f", components {comp}"
-                            parts.append(piece)
-                    if parts:
-                        return "Quantitative summary: " + "; ".join(parts) + "."
-            return "I could not derive a stable quantitative summary from current evidence."
-
-        return (
-            "I can help with slice retrieval, lesion quantification, and laterality comparison. "
-            "Please specify a target finding (for example cyst, nodules, or pleural effusion) and a focused question."
+    def _amend_last_msg_with_analysis_request(self, messages: List[Dict[str, Any]]) -> None:
+        """Append analysis instruction to the last tool-result message."""
+        if not messages or messages[-1].get("role") != "user":
+            return
+        suffix = (
+            "\n\nAll evidence images have been collected. "
+            "Now provide your clinical analysis. "
+            "Use structured markdown with headers (##) and bullet points."
         )
+        last_content = messages[-1]["content"]
+        if isinstance(last_content, str):
+            messages[-1]["content"] = last_content + suffix
+        elif isinstance(last_content, list):
+            for part in last_content:
+                if isinstance(part, dict) and part.get("type") == "text":
+                    part["text"] = part["text"] + suffix
+                    break
 
-    def _first_success_data(self, traces: List[ToolTrace], tool_name: str) -> Dict[str, Any] | None:
-        for trace in traces:
-            if trace.success and trace.tool_name == tool_name:
-                return trace.data
-        return None
+    # ---- Tool execution ----
+
+    def _execute_tool_calls(
+        self,
+        case_id: str,
+        step: int,
+        tool_calls: List[Dict[str, Any]],
+        messages: List[Dict[str, Any]],
+        traces: List[ToolTrace],
+    ) -> Tuple[List[ChatImage], bool]:
+        new_images: List[ChatImage] = []
+        any_failure = False
+        payloads: List[Dict[str, Any]] = []
+        for idx, item in enumerate(tool_calls, start=1):
+            name = str(item.get("name") or "").strip()
+            if not name:
+                continue
+            args = self._safe_json_loads(item.get("arguments"))
+            trace, payload = self._tool_executor.run_tool(
+                case_id=case_id,
+                step=step * 10 + idx,
+                tool_name=name,
+                arguments=args,
+            )
+            traces.append(trace)
+            if not trace.success:
+                any_failure = True
+            payloads.append(payload)
+            new_images.extend(self._images_from_trace(trace=trace))
+        self._append_tool_result_message(case_id=case_id, messages=messages, payloads=payloads, images=new_images)
+        return self._dedup_images(new_images), any_failure
+
+    def _append_tool_result_message(
+        self,
+        case_id: str,
+        messages: List[Dict[str, Any]],
+        payloads: List[Dict[str, Any]],
+        images: List[ChatImage],
+        request_analysis: bool = False,
+    ) -> None:
+        if not payloads:
+            messages.append({"role": "user", "content": "TOOL_RESULT_JSON:\n[]"})
+            return
+        text_blob = "TOOL_RESULT_JSON:\n" + json.dumps(payloads, ensure_ascii=False)
+        analysis_suffix = ""
+        if request_analysis:
+            overlay_captions = [img.caption for img in images if img.variant == "overlay"]
+            analysis_suffix = (
+                "\n\nAll evidence has been collected. "
+                "Now provide your clinical analysis based on the images and data above. "
+                "Use structured markdown with headers (##) and bullet points."
+            )
+        payload_images = self._vision_payload_images(case_id=case_id, images=images, max_images=6)
+        if not payload_images:
+            messages.append({"role": "user", "content": text_blob + analysis_suffix})
+            return
+        color_hint = self._overlay_color_hint(images)
+        content: List[Dict[str, Any]] = [
+            {
+                "type": "text",
+                "text": (
+                    text_blob
+                    + "\n\nTool image evidence is attached below. Review these images directly."
+                    + (f"\n{color_hint}" if color_hint else "")
+                    + analysis_suffix
+                ),
+            }
+        ]
+        content.extend(payload_images)
+        messages.append({"role": "user", "content": content})
+
+    # ---- Image extraction from tool traces ----
+
+    def _images_from_trace(self, trace: ToolTrace) -> List[ChatImage]:
+        if not trace.success:
+            return []
+        data = trace.data or {}
+        images: List[ChatImage] = []
+        if trace.tool_name == "get_slice":
+            plane = self._to_str(data.get("plane"))
+            index = self._to_int(data.get("index"))
+            view_mode = self._to_str(data.get("view_mode")) or "raw"
+            target = None
+            overlay_targets = data.get("overlay_targets")
+            if isinstance(overlay_targets, list) and overlay_targets:
+                target = self._to_str(overlay_targets[0])
+            artifact_id = self._artifact_from_data(data, "artifact_id")
+            raw_artifact_id = self._artifact_from_data(data, "raw_artifact_id")
+            if view_mode == "overlay":
+                if raw_artifact_id:
+                    images.append(ChatImage(
+                        artifact_id=raw_artifact_id, plane=plane, index=index,
+                        target=target, variant="raw",
+                        caption=self._caption(plane, index, target, "raw"),
+                    ))
+                if artifact_id:
+                    images.append(ChatImage(
+                        artifact_id=artifact_id, plane=plane, index=index,
+                        target=target, variant="overlay",
+                        caption=self._caption(plane, index, target, "overlay"),
+                    ))
+            elif artifact_id:
+                images.append(ChatImage(
+                    artifact_id=artifact_id, plane=plane, index=index,
+                    target=target, variant="raw",
+                    caption=self._caption(plane, index, target, "raw"),
+                ))
+        else:
+            for artifact_path in (trace.artifacts or []):
+                token = self._to_str(artifact_path)
+                if token and token.endswith(".png") and token != "[redacted_path]":
+                    images.append(ChatImage(
+                        artifact_id=token, variant="overlay",
+                        caption=f"{trace.tool_name} evidence",
+                    ))
+        return images
+
+    def _overlay_color_hint(self, images: List[ChatImage]) -> str:
+        overlay_targets = set()
+        for img in images:
+            if img.variant == "overlay" and img.target:
+                overlay_targets.add(img.target)
+        if not overlay_targets:
+            return ""
+        color_map = {
+            "cyst": "RED",
+            "lung_nodules": "YELLOW",
+            "airway": "CYAN",
+            "lung_vessels": "PURPLE",
+            "pleural_effusion": "TEAL",
+            "lung": "GREEN",
+        }
+        parts = []
+        for target in sorted(overlay_targets):
+            color = color_map.get(target, "COLORED")
+            parts.append(f"{color} regions = {target}")
+        return "In the overlay images: " + ", ".join(parts) + "."
+
+    # ---- Vision payload ----
+
+    def _vision_payload_images(self, case_id: str, images: List[ChatImage], max_images: int = 6) -> List[Dict[str, Any]]:
+        # Prefer overlay images for model analysis; send each with a text caption
+        overlay_imgs = [img for img in images if img.variant == "overlay"]
+        if not overlay_imgs:
+            overlay_imgs = images
+        payload_images: List[Dict[str, Any]] = []
+        for item in overlay_imgs[: max(1, int(max_images))]:
+            try:
+                data_url = self._evidence.artifact_data_url(case_id=case_id, artifact_id=item.artifact_id)
+            except Exception:  # noqa: BLE001
+                data_url = None
+            if not data_url:
+                continue
+            # Add caption text before each image so model knows what it's looking at
+            caption = item.caption or "evidence image"
+            payload_images.append({"type": "text", "text": f"[Image: {caption}]"})
+            payload_images.append({"type": "image_url", "image_url": {"url": data_url}})
+        return payload_images
+
+    # ---- Helpers ----
 
     def _artifact_from_data(self, data: Dict[str, Any], key: str) -> Optional[str]:
         raw = data.get(key)
@@ -318,12 +477,6 @@ class AgentController:
             return f"{target} | {p} {i} | {variant}"
         return f"{p} {i} | {variant}"
 
-    def _detect_language(self, question: str) -> str:
-        q = question.lower()
-        if "in chinese" in q or "中文" in question:
-            return "Chinese"
-        return "English"
-
     def _to_str(self, value: Any) -> Optional[str]:
         if isinstance(value, str):
             token = value.strip()
@@ -337,6 +490,30 @@ class AgentController:
             return int(value.strip())
         return None
 
+    def _grounding_status(self, tool_traces: List[ToolTrace]) -> str:
+        if not tool_traces:
+            return "grounded"
+        success_count = sum(1 for trace in tool_traces if trace.success)
+        if success_count == 0:
+            return "insufficient"
+        if success_count == len(tool_traces):
+            return "grounded"
+        return "partial"
+
+    def _safe_json_loads(self, raw: Any) -> Dict[str, Any]:
+        if isinstance(raw, dict):
+            return raw
+        text = str(raw or "").strip()
+        if not text:
+            return {}
+        try:
+            parsed = json.loads(text)
+        except Exception:  # noqa: BLE001
+            return {}
+        if isinstance(parsed, dict):
+            return parsed
+        return {}
+
     def _dedup_images(self, items: List[ChatImage]) -> List[ChatImage]:
         out: List[ChatImage] = []
         seen = set()
@@ -348,20 +525,231 @@ class AgentController:
             out.append(item)
         return out
 
-    def _clean_answer_text(self, raw_text: str) -> str:
-        text = str(raw_text or "").replace("\r", "\n")
-        lines = [line.strip() for line in text.split("\n") if line.strip()]
-        lines = [line for line in lines if not line.startswith("<unused")]
-        compact = " ".join(lines)
-        return " ".join(compact.split())
+    def _dedup_flags(self, flags: List[str]) -> List[str]:
+        out: List[str] = []
+        seen = set()
+        for item in flags:
+            token = str(item or "").strip()
+            if not token or token in seen:
+                continue
+            seen.add(token)
+            out.append(token)
+        return out
 
-    def _is_unacceptable_answer(self, text: str) -> bool:
-        lower = text.lower()
-        bad_markers = (
-            "identify the core task",
-            "i need to",
-            "internal reasoning",
-            "chain-of-thought",
-            "<unused",
-        )
-        return any(marker in lower for marker in bad_markers)
+    def _clean_answer_text(self, raw_text: str) -> str:
+        text = str(raw_text or "").replace("\r", "\n").strip()
+        if not text:
+            return ""
+        # Strip <unusedNN>thought...<unusedNN> thinking blocks
+        text = re.sub(r"<unused\d+>\s*thought\b.*?<unused\d+>", "\n", text, flags=re.DOTALL | re.IGNORECASE)
+        text = re.sub(r"<unused\d+>\s*thought\b.*", "", text, flags=re.DOTALL | re.IGNORECASE)
+        # Strip remaining unused tokens
+        text = re.sub(r"<unused\d+>", " ", text)
+        # Strip ```tool_code...``` blocks
+        text = re.sub(r"```tool_code.*?```", "", text, flags=re.DOTALL)
+        if "```" in text:
+            blocks = re.findall(r"```(?:json)?\s*(.*?)```", text, flags=re.IGNORECASE | re.DOTALL)
+            prefix = text.split("```", 1)[0].strip()
+            if prefix:
+                text = prefix
+            elif blocks:
+                text = blocks[0].strip()
+            else:
+                text = re.sub(r"```+", "", text)
+        # Collapse only horizontal whitespace (spaces/tabs), preserve newlines
+        text = re.sub(r"[^\S\n]+", " ", text)
+        # Collapse 3+ consecutive newlines to 2
+        text = re.sub(r"\n{3,}", "\n\n", text)
+        text = text.strip()
+        if "TOOL_RESULT_JSON" in text:
+            return ""
+        if text.startswith("{") or text.startswith("["):
+            if (
+                "\"tool_calls\"" in text
+                or ("\"tool\"" in text and "\"success\"" in text and "\"data\"" in text)
+            ):
+                return ""
+        # Strip lines that look like reasoning/planning
+        if text.lower().startswith("thought"):
+            text = ""
+        if not text:
+            return ""
+        # Detect and truncate repetitive output
+        text = self._truncate_repetition(text)
+        return text
+
+    def _truncate_repetition(self, text: str) -> str:
+        """Detect model degeneration (repeated paragraphs/lines) and truncate."""
+        lines = text.split("\n")
+        if len(lines) < 4:
+            return text
+        # Pass 1: cut at first repeated ## header
+        seen_headers: dict[str, int] = {}
+        cut_at = -1
+        for i, line in enumerate(lines):
+            stripped = line.strip()
+            if stripped.startswith("## "):
+                if stripped in seen_headers:
+                    cut_at = i
+                    break
+                seen_headers[stripped] = i
+        if cut_at > 0:
+            lines = lines[:cut_at]
+        # Pass 2: detect ANY repeated non-trivial line (>15 chars)
+        final_lines: list[str] = []
+        seen_lines: dict[str, int] = {}
+        consecutive_repeats = 0
+        for line in lines:
+            stripped = line.strip()
+            if len(stripped) > 15:
+                count = seen_lines.get(stripped, 0)
+                if count >= 1:
+                    consecutive_repeats += 1
+                    if consecutive_repeats >= 2:
+                        break
+                    continue
+                seen_lines[stripped] = count + 1
+                consecutive_repeats = 0
+            final_lines.append(line)
+        return "\n".join(final_lines).strip()
+
+    def _parse_tool_calls_from_text(self, text: str) -> List[Dict[str, Any]]:
+        raw = str(text or "").strip()
+        if not raw:
+            return []
+
+        # 1) Try MedGemma tool_code blocks: ```tool_code\nprint(func(args))\n```
+        tool_code_blocks = re.findall(r"```tool_code\s*(.*?)```", raw, flags=re.DOTALL)
+        for block in tool_code_blocks:
+            calls = self._parse_tool_code_block(block)
+            if calls:
+                return calls
+
+        # 2) Try JSON-based tool calls (including inside thinking blocks)
+        candidates: List[str] = [raw]
+        # Extract all ``` blocks (json, tool_code, etc.)
+        all_blocks = re.findall(r"```(?:json|tool_code)?\s*(.*?)```", raw, flags=re.IGNORECASE | re.DOTALL)
+        candidates.extend(all_blocks)
+
+        for candidate in candidates:
+            payload = self._safe_json_loads_any(candidate)
+            if payload is None:
+                continue
+            calls = self._extract_tool_calls(payload)
+            if calls:
+                return calls
+
+        # 3) Last resort: find any JSON object with tool_calls in the entire text
+        tc_match = re.search(r'\{[^{}]*"tool_calls"\s*:\s*\[.*?\]\s*\}', raw, flags=re.DOTALL)
+        if tc_match:
+            payload = self._safe_json_loads_any(tc_match.group(0))
+            if payload is not None:
+                calls = self._extract_tool_calls(payload)
+                if calls:
+                    return calls
+
+        return []
+
+    def _parse_tool_code_block(self, block: str) -> List[Dict[str, Any]]:
+        """Parse MedGemma tool_code format: print(func_name(key='val', ...))"""
+        calls: List[Dict[str, Any]] = []
+        lines = [line.strip() for line in block.strip().split("\n") if line.strip()]
+        for line in lines:
+            # Strip print(...) wrapper
+            match = re.match(r"^(?:print\s*\(\s*)?(\w+)\s*\((.*)\)\s*\)?$", line, re.DOTALL)
+            if not match:
+                continue
+            func_name = match.group(1).strip()
+            args_str = match.group(2).strip()
+            arguments = self._parse_python_kwargs(args_str)
+            calls.append({
+                "id": f"tc_{func_name}_{len(calls)+1}",
+                "name": func_name,
+                "arguments": json.dumps(arguments, ensure_ascii=False),
+            })
+        return calls
+
+    def _parse_python_kwargs(self, args_str: str) -> Dict[str, Any]:
+        """Parse Python keyword arguments like: key1='val1', key2=['a','b'], key3=100"""
+        if not args_str.strip():
+            return {}
+        # Clean up trailing parentheses from print() wrapper
+        cleaned = args_str.rstrip(")")
+        # Split on commas that precede keyword arguments
+        result: Dict[str, Any] = {}
+        for part in re.split(r",\s*(?=\w+\s*=)", cleaned):
+            kv = part.strip().split("=", 1)
+            if len(kv) != 2:
+                continue
+            key = kv[0].strip()
+            val_str = kv[1].strip()
+            # Try parsing the value as a Python literal via JSON conversion
+            json_val = val_str.replace("'", '"')
+            try:
+                result[key] = json.loads(json_val)
+                continue
+            except Exception:  # noqa: BLE001
+                pass
+            # Strip quotes
+            result[key] = val_str.strip("'\"")
+        return result
+
+    def _extract_tool_calls(self, payload: Any) -> List[Dict[str, Any]]:
+        calls: List[Dict[str, Any]] = []
+        if isinstance(payload, dict) and isinstance(payload.get("tool_calls"), list):
+            source = payload.get("tool_calls", [])
+        elif isinstance(payload, dict) and payload.get("action") == "tool":
+            source = [payload]
+        elif isinstance(payload, list):
+            source = payload
+        else:
+            return []
+
+        for idx, item in enumerate(source, start=1):
+            if not isinstance(item, dict):
+                continue
+            if "success" in item and "data" in item and ("tool" in item or "tool_name" in item):
+                continue
+            name = item.get("name") or item.get("tool")
+            if not isinstance(name, str) or not name.strip():
+                continue
+            arguments = item.get("arguments", {})
+            if not isinstance(arguments, dict):
+                parsed = self._safe_json_loads(arguments)
+                arguments = parsed if isinstance(parsed, dict) else {}
+            calls.append(
+                {
+                    "id": str(item.get("id") or f"text_call_{idx}"),
+                    "name": name.strip(),
+                    "arguments": json.dumps(arguments, ensure_ascii=False),
+                }
+            )
+        return calls
+
+    def _safe_json_loads_any(self, raw: Any) -> Any:
+        if isinstance(raw, (dict, list)):
+            return raw
+        text = str(raw or "").strip()
+        if not text:
+            return None
+        if text.lower().startswith("json"):
+            text = text[4:].strip()
+        try:
+            return json.loads(text)
+        except Exception:  # noqa: BLE001
+            pass
+        obj_start = text.find("{")
+        obj_end = text.rfind("}")
+        if 0 <= obj_start < obj_end:
+            try:
+                return json.loads(text[obj_start : obj_end + 1])
+            except Exception:  # noqa: BLE001
+                pass
+        arr_start = text.find("[")
+        arr_end = text.rfind("]")
+        if 0 <= arr_start < arr_end:
+            try:
+                return json.loads(text[arr_start : arr_end + 1])
+            except Exception:  # noqa: BLE001
+                pass
+        return None

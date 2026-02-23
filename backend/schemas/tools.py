@@ -23,60 +23,34 @@ class ToolResult(BaseModel):
     error: Optional[ToolError] = None
 
 
-class GetQuantTableRequest(BaseModel):
+class GetQuantMetricsRequest(BaseModel):
     targets: Optional[List[str]] = None
     use_cached: bool = True
-    force_recompute: bool = False
 
 
-class Render3DComboRequest(BaseModel):
-    combo_id: str
-    views: List[Plane] = Field(default_factory=lambda: ["axial", "coronal", "sagittal"])
-    need_rotation_series: bool = True
-    force_rerender: bool = False
+class GetLesionIndexRequest(BaseModel):
+    target: str
+    mode: Literal["max_burden", "topk_lesions", "centroid"]
+    plane: Literal["axial", "coronal", "sagittal", "auto"] = "auto"
+    top_k: int = 3
 
 
-class ExtractSliceRequest(BaseModel):
+class GetSliceRequest(BaseModel):
     plane: Plane
     index: int
-    window_center: float = -600.0
-    window_width: float = 1500.0
-
-
-class ExtractSliceOverlayRequest(BaseModel):
-    plane: Plane
-    index: int
-    overlay_targets: List[str]
+    view_mode: Literal["raw", "overlay"] = "raw"
+    overlay_targets: List[str] = Field(default_factory=list)
     alpha: float = 0.4
     window_center: float = -600.0
     window_width: float = 1500.0
 
 
-class FindMaxBurdenSliceRequest(BaseModel):
+class GetLateralityRequest(BaseModel):
     target: str
-    plane: Optional[Plane] = None
+    metric: Literal["burden", "volume", "count"] = "burden"
 
 
-class MeasureLesionRequest(BaseModel):
+class GetLesionInstancesRequest(BaseModel):
     target: str
-    top_k: int = Field(default=5, ge=1, le=100)
-    sort_by: str = "volume_mm3"
-
-
-class CompareLeftRightRequest(BaseModel):
-    target: str
-    metric: Literal["volume", "count", "burden"] = "volume"
-
-
-class GetTargetBurdenTripletRequest(BaseModel):
-    target: str
-    include_raw: bool = False
-    include_overlay: bool = True
-    alpha: float = 0.4
-    window_center: float = -600.0
-    window_width: float = 1500.0
-
-
-class BuildStructuredReportRequest(BaseModel):
-    question_context: Optional[str] = None
-    include_sections: Optional[List[str]] = None
+    sort_by: Literal["volume_mm3", "voxel_count"] = "volume_mm3"
+    top_k: int = 10

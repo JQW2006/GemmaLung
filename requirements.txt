@@ -1,0 +1,22 @@
+# GemmaLung — MedGemma-powered Lung CT Diagnostic Assistant
+# Core web framework
+fastapi>=0.100.0
+uvicorn>=0.23.0
+streamlit>=1.30.0
+
+# HTTP client
+httpx>=0.25.0
+
+# Data validation
+pydantic>=2.0.0
+
+# Medical imaging
+nibabel>=5.0.0
+numpy>=1.24.0
+scipy>=1.10.0
+Pillow>=10.0.0
+
+# MedGemma model serving (install separately on GPU server)
+# vllm>=0.6.0
+# torch>=2.0.0
+# transformers>=4.50.0

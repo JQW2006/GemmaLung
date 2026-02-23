@@ -106,22 +106,6 @@ def chat_turn(
     return _post(f"/api/v1/cases/{case_id}/chat/turn", json=payload)
 
 
-# ---- Tools (direct) ----
-
-def tool_get_quant_table(case_id: str, targets: Optional[List[str]] = None) -> Dict[str, Any]:
-    return _post(
-        f"/api/v1/cases/{case_id}/tools/get_quant_table",
-        json={"targets": targets, "use_cached": True, "force_recompute": False},
-    )
-
-
-def tool_render_3d_combo(case_id: str, combo_id: str) -> Dict[str, Any]:
-    return _post(
-        f"/api/v1/cases/{case_id}/tools/render_3d_combo",
-        json={"combo_id": combo_id, "need_rotation_series": False},
-    )
-
-
 # ---- WebGL / VTK.js demo ----
 
 def webgl_mesh(

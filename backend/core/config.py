@@ -60,9 +60,9 @@ def get_config() -> AppConfig:
         "pleural_effusion": "#26A69A",
     }
     llm_base_url = os.environ.get("GEMMALUNG_LLM_BASE_URL", "http://127.0.0.1:8000")
-    llm_model = os.environ.get("GEMMALUNG_LLM_MODEL", "local-llm")
+    llm_model = os.environ.get("GEMMALUNG_LLM_MODEL", "google/medgemma-1.5-4b-it")
     llm_timeout_sec = float(os.environ.get("GEMMALUNG_LLM_TIMEOUT_SEC", "180"))
-    agent_max_steps = int(os.environ.get("GEMMALUNG_AGENT_MAX_STEPS", "6"))
+    agent_max_steps = int(os.environ.get("GEMMALUNG_AGENT_MAX_STEPS", "8"))
     return AppConfig(
         project_root=project_root,
         cases_root=cases_root,

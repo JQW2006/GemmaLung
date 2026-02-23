@@ -1,7 +1,6 @@
-"""GemmaLung V1 — Streamlit Frontend Entry Point.
+"""GemmaLung — Streamlit Frontend Entry Point.
 
 Usage:
-    cd /staff/jiaqiwei/DCLD/GemmaLung
     streamlit run frontend/app.py --server.port 8501
 """
 from __future__ import annotations
@@ -21,7 +20,7 @@ from frontend.navigation import current_page, nav_items, set_page
 
 st.set_page_config(
     page_title="GemmaLung — Lung Diagnosis Assistant",
-    page_icon="🫁",
+    page_icon="GL",
     layout="wide",
     initial_sidebar_state="expanded",
 )
@@ -30,14 +29,43 @@ st.set_page_config(
 st.markdown(
     """
     <style>
-    /* Keep enough top spacing to avoid heading clipping */
-    .block-container { padding-top: 2.4rem; padding-bottom: 1rem; }
-    /* Sidebar styling */
+    /* Layout */
+    .block-container { padding-top: 3.2rem; padding-bottom: 1rem; }
     [data-testid="stSidebar"] > div:first-child { padding-top: 1rem; }
-    /* Hide Streamlit auto-multipage nav; we use custom sidebar nav below */
     [data-testid="stSidebarNav"] { display: none; }
-    /* Chat container scrollable */
     [data-testid="stVerticalBlock"] > div { max-height: none; }
+
+    /* Chat message styling */
+    [data-testid="stChatMessage"] {
+        border-radius: 8px;
+        padding: 0.6rem 0.8rem;
+        margin-bottom: 0.3rem;
+    }
+    [data-testid="stChatMessage"] p {
+        font-size: 0.92rem;
+        line-height: 1.55;
+    }
+    [data-testid="stChatMessage"] li {
+        font-size: 0.92rem;
+        line-height: 1.55;
+    }
+    [data-testid="stChatMessage"] h2 {
+        font-size: 1.1rem;
+        margin-top: 0.6rem;
+        margin-bottom: 0.3rem;
+    }
+    [data-testid="stChatMessage"] h3 {
+        font-size: 1.0rem;
+        margin-top: 0.5rem;
+        margin-bottom: 0.2rem;
+    }
+
+    /* Quick question buttons */
+    div[data-testid="stHorizontalBlock"] button[kind="secondary"] {
+        font-size: 0.8rem;
+        padding: 0.35rem 0.5rem;
+        border-radius: 6px;
+    }
     </style>
     """,
     unsafe_allow_html=True,
@@ -47,7 +75,7 @@ st.markdown(
 current = current_page()
 with st.sidebar:
     st.title("GemmaLung")
-    st.caption("V1 — Lung Diagnosis Assistant")
+    st.caption("AI-Powered Lung CT Analysis")
     st.divider()
 
     st.caption("Navigation")

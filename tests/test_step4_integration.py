@@ -1,7 +1,7 @@
 """Step 4 integration tests – run against the live FastAPI backend.
 
 Usage:
-    cd /staff/jiaqiwei/DCLD/GemmaLung
+    cd /path/to/GemmaLung
     python -m pytest tests/test_step4_integration.py -v
 
 Requires the backend to be running:
@@ -29,17 +29,6 @@ REGRESSION_CASES_FILE = Path(
         str(PROJECT_ROOT / "tests" / "regression_cases_step6.json"),
     )
 )
-
-
-def _artifact_to_relative(case_id: str, abs_path: str | None) -> str | None:
-    if not abs_path:
-        return None
-    marker = f"data/cases/{case_id}/"
-    idx = abs_path.find(marker)
-    if idx < 0:
-        return None
-    return abs_path[idx + len(marker):]
-
 
 @pytest.fixture(scope="module")
 def client():
@@ -214,60 +203,7 @@ def test_artifact_disallowed_extension(client: httpx.Client):
     assert r.status_code == 403
 
 
-# ---- tools (existing, smoke check) ----
-
-def test_tool_get_quant_table(client: httpx.Client):
-    r = client.post(
-        f"/api/v1/cases/{TEST_CASE}/tools/get_quant_table",
-        json={"use_cached": True},
-    )
-    assert r.status_code == 200
-    body = r.json()
-    assert body["success"] is True
-    assert body["data"]["from_cache"] is True
-
-
-def test_tool_get_quant_table_cache_consistency(client: httpx.Client):
-    r1 = client.post(
-        f"/api/v1/cases/{TEST_CASE}/tools/get_quant_table",
-        json={"use_cached": True},
-    )
-    r2 = client.post(
-        f"/api/v1/cases/{TEST_CASE}/tools/get_quant_table",
-        json={"use_cached": True},
-    )
-    assert r1.json()["data"]["from_cache"] is True
-    assert r2.json()["data"]["from_cache"] is True
-    assert r1.json()["data"]["metrics_by_target"] == r2.json()["data"]["metrics_by_target"]
-
-
-def test_tool_render_3d_combo(client: httpx.Client):
-    r = client.post(
-        f"/api/v1/cases/{TEST_CASE}/tools/render_3d_combo",
-        json={"combo_id": "combo_lung_cyst", "need_rotation_series": False},
-    )
-    assert r.status_code == 200
-    body = r.json()
-    assert body["success"] is True
-
-
-def test_tool_render_3d_combo_cache_hit(client: httpx.Client):
-    r1 = client.post(
-        f"/api/v1/cases/{TEST_CASE}/tools/render_3d_combo",
-        json={"combo_id": "combo_lung_cyst", "need_rotation_series": False},
-    )
-    r2 = client.post(
-        f"/api/v1/cases/{TEST_CASE}/tools/render_3d_combo",
-        json={"combo_id": "combo_lung_cyst", "need_rotation_series": False},
-    )
-    assert r1.status_code == 200
-    assert r2.status_code == 200
-    b1 = r1.json()
-    b2 = r2.json()
-    assert b1["success"] is True
-    assert b2["success"] is True
-    assert b1["data"]["from_cache"] is True
-    assert b2["data"]["from_cache"] is True
+# ---- tools (minimal v1) ----
 
 
 def test_tool_load_case_context(client: httpx.Client):
@@ -277,37 +213,89 @@ def test_tool_load_case_context(client: httpx.Client):
     assert r.json()["data"]["case_id"] == TEST_CASE
 
 
-def test_tool_build_structured_report_and_export(client: httpx.Client):
+def test_tool_extract_slice(client: httpx.Client):
     r = client.post(
-        f"/api/v1/cases/{TEST_CASE}/tools/build_structured_report",
-        json={"question_context": "step6 integration test"},
+        f"/api/v1/cases/{TEST_CASE}/tools/extract_slice",
+        json={"plane": "axial", "index": 100},
     )
     assert r.status_code == 200
     body = r.json()
     assert body["success"] is True
-    data = body["data"]
+    assert body["data"]["plane"] == "axial"
+    assert body["data"]["index"] == 100
+    assert isinstance(body["data"].get("slice_path"), str)
 
-    report_json = data.get("report_json", {})
-    assert "case_summary" in report_json
-    assert "key_findings" in report_json
-    assert "imaging_impression" in report_json
 
-    report_json_path = data.get("report_json_path")
-    report_md_path = data.get("report_markdown_path")
-    assert report_json_path
-    assert report_md_path
+def test_tool_extract_slice_overlay(client: httpx.Client):
+    r = client.post(
+        f"/api/v1/cases/{TEST_CASE}/tools/extract_slice_overlay",
+        json={"plane": "axial", "index": 100, "overlay_targets": ["cyst"], "alpha": 0.4},
+    )
+    assert r.status_code == 200
+    body = r.json()
+    assert body["success"] is True
+    assert body["data"]["plane"] == "axial"
+    assert body["data"]["index"] == 100
+    assert isinstance(body["data"].get("raw_slice_path"), str)
+    assert isinstance(body["data"].get("overlay_slice_path"), str)
 
-    json_rel = _artifact_to_relative(TEST_CASE, report_json_path)
-    md_rel = _artifact_to_relative(TEST_CASE, report_md_path)
-    assert json_rel
-    assert md_rel
 
-    r_json = client.get(f"/api/v1/artifacts/{TEST_CASE}/{json_rel}")
-    r_md = client.get(f"/api/v1/artifacts/{TEST_CASE}/{md_rel}")
-    assert r_json.status_code == 200
-    assert r_md.status_code == 200
-    assert "json" in r_json.headers.get("content-type", "")
-    assert "text" in r_md.headers.get("content-type", "")
+def test_tool_get_max_burden_slice_bundle(client: httpx.Client):
+    r = client.post(
+        f"/api/v1/cases/{TEST_CASE}/tools/get_max_burden_slice_bundle",
+        json={"target": "cyst", "plane": "auto", "include_raw": True, "include_overlay": True},
+    )
+    assert r.status_code == 200
+    body = r.json()
+    assert body["success"] is True
+    assert body["data"]["target"] == "cyst"
+    assert isinstance(body["data"].get("selected_plane"), str)
+    assert isinstance(body["data"].get("selected_index"), int)
+
+
+def test_tool_get_target_overview_bundle(client: httpx.Client):
+    r = client.post(
+        f"/api/v1/cases/{TEST_CASE}/tools/get_target_overview_bundle",
+        json={"target": "cyst", "top_k": 3, "include_raw": True, "include_overlay": True},
+    )
+    assert r.status_code == 200
+    body = r.json()
+    assert body["success"] is True
+    assert body["data"]["target"] == "cyst"
+    triplet = body["data"].get("triplet", [])
+    assert isinstance(triplet, list)
+    assert len(triplet) >= 1
+
+
+def test_tool_get_laterality_evidence_bundle(client: httpx.Client):
+    r = client.post(
+        f"/api/v1/cases/{TEST_CASE}/tools/get_laterality_evidence_bundle",
+        json={"target": "cyst", "metric": "burden", "plane": "auto", "include_raw": True, "include_overlay": True},
+    )
+    assert r.status_code == 200
+    body = r.json()
+    assert body["success"] is True
+    assert body["data"]["target"] == "cyst"
+    assert body["data"]["metric"] == "burden"
+    assert isinstance(body["data"].get("evidence_slices", []), list)
+
+
+def test_tool_get_top_lesion_gallery_bundle(client: httpx.Client):
+    r = client.post(
+        f"/api/v1/cases/{TEST_CASE}/tools/get_top_lesion_gallery_bundle",
+        json={
+            "target": "lung_nodules",
+            "top_k": 3,
+            "views_per_lesion": "axial_only",
+            "include_raw": True,
+            "include_overlay": True,
+        },
+    )
+    assert r.status_code == 200
+    body = r.json()
+    assert body["success"] is True
+    assert body["data"]["target"] == "lung_nodules"
+    assert isinstance(body["data"].get("lesions", []), list)
 
 
 # ---- gate ----
@@ -355,14 +343,9 @@ def test_regression_cases_ready_and_cache(client: httpx.Client, regression_cases
         metrics_body = metrics_resp.json()
         assert "lung" in metrics_body.get("targets", {})
 
-        quant_resp = client.post(
-            f"/api/v1/cases/{case_id}/tools/get_quant_table",
-            json={"use_cached": True},
-        )
-        assert quant_resp.status_code == 200
-        quant_body = quant_resp.json()
-        assert quant_body["success"] is True
-        assert quant_body["data"]["from_cache"] is True
+        context_resp = client.post(f"/api/v1/cases/{case_id}/tools/load_case_context")
+        assert context_resp.status_code == 200
+        assert context_resp.json().get("success") is True
 
 
 # ---- OpenAPI docs ----

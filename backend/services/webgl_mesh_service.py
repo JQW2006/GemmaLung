@@ -125,7 +125,9 @@ class WebGLMeshService:
         if not ct_path.exists():
             raise ValueError(f"ct not found: {ct_path}")
 
-        volume = self._load_ct_volume_cached(str(ct_path), self._source_signature(ct_path))
+        source_sig = self._source_signature(ct_path)
+        volume = self._load_ct_volume_cached(str(ct_path), source_sig)
+        spacing_xyz = self._load_ct_spacing_cached(str(ct_path), source_sig)
         if volume.ndim != 3:
             raise ValueError(f"ct volume must be 3D, got shape={tuple(volume.shape)}")
 
@@ -144,6 +146,7 @@ class WebGLMeshService:
                 b_size=ny,
                 wc=float(window_center),
                 ww=float(window_width),
+                spacing_xyz=spacing_xyz,
             ),
             "coronal": self._build_pick_slice_item(
                 volume=volume,
@@ -154,6 +157,7 @@ class WebGLMeshService:
                 b_size=nz,
                 wc=float(window_center),
                 ww=float(window_width),
+                spacing_xyz=spacing_xyz,
             ),
             "sagittal": self._build_pick_slice_item(
                 volume=volume,
@@ -164,6 +168,7 @@ class WebGLMeshService:
                 b_size=nz,
                 wc=float(window_center),
                 ww=float(window_width),
+                spacing_xyz=spacing_xyz,
             ),
         }
 
@@ -469,6 +474,7 @@ class WebGLMeshService:
         b_size: int,
         wc: float,
         ww: float,
+        spacing_xyz: Tuple[float, float, float],
     ) -> Dict:
         axis = {"sagittal": 0, "coronal": 1, "axial": 2}[plane]
         raw2d = self._extract_plane(volume, axis=axis, index=int(slice_index))
@@ -479,6 +485,16 @@ class WebGLMeshService:
         marker_y = int(b_size - 1 - marker_b)
         marker_x = int(np.clip(marker_x, 0, disp.shape[1] - 1))
         marker_y = int(np.clip(marker_y, 0, disp.shape[0] - 1))
+
+        scaled_h, scale_y = self._target_display_height(
+            height=int(disp.shape[0]),
+            plane=plane,
+            spacing_xyz=spacing_xyz,
+        )
+        if scaled_h != int(disp.shape[0]):
+            disp = self._resize_height(disp, new_height=scaled_h, resample=Image.BILINEAR)
+            marker_y = int(round(marker_y * scale_y))
+            marker_y = int(np.clip(marker_y, 0, disp.shape[0] - 1))
 
         rgb = np.repeat(disp[:, :, None], 3, axis=2)
         marked = self._draw_marker(rgb, x=marker_x, y=marker_y)
@@ -520,6 +536,16 @@ class WebGLMeshService:
         img = nib.load(ct_path)
         return np.asarray(img.get_fdata(dtype=np.float32), dtype=np.float32)
 
+    @staticmethod
+    @lru_cache(maxsize=8)
+    def _load_ct_spacing_cached(ct_path: str, source_sig: str) -> Tuple[float, float, float]:  # noqa: ARG004
+        img = nib.load(ct_path)
+        zooms = img.header.get_zooms()[:3]
+        sx = float(zooms[0]) if len(zooms) > 0 else 1.0
+        sy = float(zooms[1]) if len(zooms) > 1 else 1.0
+        sz = float(zooms[2]) if len(zooms) > 2 else 1.0
+        return max(sx, 1e-6), max(sy, 1e-6), max(sz, 1e-6)
+
     def _extract_plane(self, arr: np.ndarray, axis: int, index: int) -> np.ndarray:
         if axis == 0:
             return arr[index, :, :]
@@ -536,6 +562,37 @@ class WebGLMeshService:
 
     def _to_display(self, arr2d: np.ndarray) -> np.ndarray:
         return np.flipud(arr2d.T)
+
+    def _display_pixel_spacing(self, plane: str, spacing_xyz: Tuple[float, float, float]) -> Tuple[float, float]:
+        sx, sy, sz = spacing_xyz
+        if plane == "axial":
+            return sy, sx
+        if plane == "coronal":
+            return sz, sx
+        return sz, sy
+
+    def _target_display_height(
+        self,
+        height: int,
+        plane: str,
+        spacing_xyz: Tuple[float, float, float],
+    ) -> Tuple[int, float]:
+        row_spacing, col_spacing = self._display_pixel_spacing(plane=plane, spacing_xyz=spacing_xyz)
+        scale = float(row_spacing / max(col_spacing, 1e-6))
+        if not np.isfinite(scale) or abs(scale - 1.0) < 0.02:
+            return max(int(height), 1), 1.0
+        new_h = max(int(round(max(int(height), 1) * scale)), 1)
+        return new_h, scale
+
+    def _resize_height(self, arr: np.ndarray, new_height: int, resample: int) -> np.ndarray:
+        if arr.ndim != 2:
+            return arr
+        h, w = arr.shape
+        if new_height <= 0 or h == new_height:
+            return arr
+        img = Image.fromarray(arr, mode="L")
+        out = img.resize((w, int(new_height)), resample=resample)
+        return np.asarray(out, dtype=arr.dtype)
 
     def _existing_target_paths(self, case_id: str) -> Dict[str, Path]:
         case_dir = self._repo.case_dir(case_id)
