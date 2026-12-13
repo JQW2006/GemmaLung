@@ -1,29 +1,29 @@
-# GemmaLung: AI-Powered Interactive Lung CT Analysis Platform
+# GemmaLung · Interactive lung CT explorer
+
+**Double-click a point on a 3D lung model to locate it in three CT planes. Ask MedGemma to compare measurements, then inspect the slices behind its answer.**
+
+[Project write-up](docs/KAGGLE_WRITEUP.md) · [Seven demo questions](docs/QUICK_QUESTION_DEMO_SCRIPT.md) · [Quick start](#quick-start) · [Tool reference](#tool-design)
 
 [![MedGemma](https://img.shields.io/badge/Model-MedGemma%201.5%204B-blue)](https://huggingface.co/google/medgemma-1.5-4b-it)
 [![License](https://img.shields.io/badge/License-Apache%202.0-green)](LICENSE)
 [![Kaggle](https://img.shields.io/badge/Competition-MedGemma%20Impact%20Challenge-orange)](https://www.kaggle.com/competitions/med-gemma-impact-challenge)
 
-GemmaLung is a web-based, AI-powered lung CT analysis platform designed for radiologists and clinicians. Think of it as an **intelligent, conversational ITK-SNAP** — combining interactive 3D visualization with a MedGemma-driven AI assistant that can retrieve, quantify, and interpret pulmonary findings through natural language.
+This research prototype combines a WebGL viewer, a Streamlit interface and a FastAPI backend. The repository contains code and documentation only. Bring your own de-identified cases and segmentation masks. The outputs are for research and require independent review.
 
-## Two Core Pillars
+## Explore a case
 
-### 1. Interactive 3D Visualization with Linked Slice Navigation
+| In the viewer | What to inspect |
+| --- | --- |
+| Select a structure | Show the lungs together with cysts, nodules, airways, vessels or pleural effusion. Rotate the mesh to inspect the spatial distribution. |
+| Double-click the mesh | Compare axial, coronal and sagittal slices at the same location. |
+| Ask “How does cyst burden differ between the left and right lungs?” | Inspect the measurements returned by `get_laterality` alongside the model’s summary. |
+| Ask for the five largest cysts | Check volumes and coordinates returned by `get_lesion_instances`. |
 
-GemmaLung provides a **browser-based 3D WebGL viewer** that renders multi-structure segmentation masks (lung, cyst, nodule, airway, vessel, pleural effusion) as interactive 3D meshes. Clinicians can:
+The [WebGL viewer](frontend/ui_components/webgl_viewer.py) handles interaction. The [agent controller](backend/agent/controller.py) selects from five [imaging tools](backend/services/evidence_tool_service.py) and passes results back to MedGemma.
 
-- **Select rendering combos** — choose which structures to visualize (e.g., "Lung + Cyst", "Overview (All)")
-- **Rotate, zoom, and pan** — full 3D manipulation in the browser via mouse/trackpad
-- **Click-to-locate** — double-click any point on the 3D mesh to instantly generate **linked tri-planar slices** (axial, coronal, sagittal) at that exact anatomical location
-- **Rapidly assess spatial distribution** — understand 3D lesion spread without scrolling through hundreds of 2D slices
+## Example questions and tasks
 
-This human-centered design directly addresses how radiologists work: instead of mentally reconstructing 3D anatomy from sequential 2D slices, they can see the full picture first, then drill into specific regions of interest.
-
-### 2. MedGemma-Powered AI Diagnostic Agent
-
-GemmaLung integrates **Google MedGemma 1.5 4B** as an intelligent conversational agent with 5 composable tools. The agent autonomously decides which tools to invoke, chains multi-step reasoning, and produces structured clinical analysis — all grounded in actual CT evidence.
-
-The AI assistant supports 7 validated clinical scenarios:
+The [demo script](docs/QUICK_QUESTION_DEMO_SCRIPT.md) covers seven scenarios.
 
 | # | Scenario | What It Does |
 |---|----------|--------------|
@@ -141,7 +141,7 @@ GemmaLung/
 └── README.md
 ```
 
-## Open-source Release (Privacy-Safe)
+## Preparing a public release
 
 - This public repository should contain **code + docs only**. Do **not** publish patient-level data, derived medical images, or runtime logs.
 - Run the preflight check before publishing:
@@ -150,11 +150,11 @@ GemmaLung/
 bash scripts/oss_preflight_check.sh
 ```
 
-- Detailed release checklist (Chinese): `docs/OPEN_SOURCE_RELEASE_GUIDE_ZH.md`
+- [Detailed release checklist in Chinese](docs/OPEN_SOURCE_RELEASE_GUIDE_ZH.md)
 
 ## Tool Design
 
-5 generic, composable tools that MedGemma autonomously orchestrates:
+MedGemma can combine these five tools in a single conversation.
 
 | Tool | Purpose |
 |------|---------|
@@ -164,14 +164,11 @@ bash scripts/oss_preflight_check.sh
 | `get_lesion_instances` | Connected-component analysis — individual lesion measurements |
 | `get_laterality` | Left vs. right lung quantitative comparison |
 
-## Why MedGemma
+## Model and deployment
 
-GemmaLung leverages MedGemma's unique strengths over general-purpose models:
+[MedGemma 1.5 4B](https://huggingface.co/google/medgemma-1.5-4b-it) receives text and CT overlays through an OpenAI-compatible endpoint. The [tool registry](backend/agent/tool_registry.py) defines the available calls. The [executor](backend/agent/tool_executor.py) records their results so you can check the model’s response against the returned measurements.
 
-- **Multimodal medical reasoning** — MedGemma directly views CT overlay images and provides image-grounded analysis, not hallucinated descriptions
-- **Agentic tool orchestration** — autonomously selects which tools to call and chains multi-step workflows, adapting to each clinical question
-- **Medical domain knowledge** — pre-trained on medical literature and imaging data, enabling clinically relevant observations about lesion morphology, distribution patterns, and differential considerations
-- **Efficient deployment** — 4B parameters runs on a single GPU, suitable for on-premise clinical environments where data privacy matters
+For experiments on how a model chooses which CT slices to inspect next, see [GSP + MSVR](https://github.com/JQW2006/dcld-gsp-msvr).
 
 ## Citation
 
